@@ -106,6 +106,8 @@ enum class SMTExprKind : std::uint8_t {
   FPIsSubnormal,
   FPIsNormal,
   FPIsZero,
+  FPIsNegative,
+  FPIsPositive,
   FPMul,
   FPDiv,
   FPRem,

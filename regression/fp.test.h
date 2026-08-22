@@ -49,6 +49,12 @@ inline void fp_native_bv_predicate_parity(const camada::SMTSolverRef &solver) {
   check_predicate("is_normal", [&](const camada::SMTExprRef &fp) {
     return solver->mkFPIsNormal(fp);
   });
+  check_predicate("is_negative", [&](const camada::SMTExprRef &fp) {
+    return solver->mkFPIsNegative(fp);
+  });
+  check_predicate("is_positive", [&](const camada::SMTExprRef &fp) {
+    return solver->mkFPIsPositive(fp);
+  });
 }
 
 // The FPNegBehavior distinction is observable under the BV encoding and
@@ -89,6 +95,39 @@ inline void fp_neg_nan_payload_bits(const camada::SMTSolverRef &solver) {
       bits_of(camada::FPEncoding::Native, camada::FPNegBehavior::FlipSignBit) ==
       bits_of(camada::FPEncoding::Native,
               camada::FPNegBehavior::PreserveNaNPayload));
+}
+
+inline void fp_sign_predicate_semantics(const camada::SMTSolverRef &solver) {
+  // NaN has no sign in SMT-LIB: it is neither negative nor positive, even
+  // when its sign bit is set. A plain sign-bit test gets that case wrong.
+  const auto holds = [&](camada::FPEncoding Enc, const std::string &Bits,
+                         bool Negative) {
+    solver->reset();
+    auto x = solver->mkFPFromBin(Bits, 8, Enc);
+    auto pred =
+        Negative ? solver->mkFPIsNegative(x) : solver->mkFPIsPositive(x);
+    solver->addConstraint(pred);
+    return solver->check() == camada::CheckResult::SAT;
+  };
+
+  const std::string NegNan = "11111111110000000000000000000000";
+  const std::string PosOne = "00111111100000000000000000000000";
+  const std::string NegZero = "10000000000000000000000000000000";
+  const std::string NegInf = "11111111100000000000000000000000";
+  const std::string PosInf = "01111111100000000000000000000000";
+
+  for (auto Enc : {camada::FPEncoding::Native, camada::FPEncoding::BV}) {
+    REQUIRE_FALSE(holds(Enc, NegNan, true));
+    REQUIRE_FALSE(holds(Enc, NegNan, false));
+    REQUIRE(holds(Enc, PosOne, false));
+    REQUIRE_FALSE(holds(Enc, PosOne, true));
+    REQUIRE(holds(Enc, NegZero, true));
+    REQUIRE_FALSE(holds(Enc, NegZero, false));
+    REQUIRE(holds(Enc, NegInf, true));
+    REQUIRE_FALSE(holds(Enc, NegInf, false));
+    REQUIRE(holds(Enc, PosInf, false));
+    REQUIRE_FALSE(holds(Enc, PosInf, true));
+  }
 }
 
 inline void fp_neg_nan_native_bv_parity(const camada::SMTSolverRef &solver) {

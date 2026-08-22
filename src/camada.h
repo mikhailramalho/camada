@@ -385,6 +385,14 @@ public:
   /// Creates a floating-point isZero operation
   virtual SMTExprRef mkFPIsZero(const SMTExprRef &Exp) = 0;
 
+  /// Creates a floating-point isNegative operation. True for negative
+  /// numbers, -0 and -oo; false for NaN, which has no sign in SMT-LIB.
+  virtual SMTExprRef mkFPIsNegative(const SMTExprRef &Exp) = 0;
+
+  /// Creates a floating-point isPositive operation. True for positive
+  /// numbers, +0 and +oo; false for NaN, which has no sign in SMT-LIB.
+  virtual SMTExprRef mkFPIsPositive(const SMTExprRef &Exp) = 0;
+
   // NaN results, for every operation below that computes a value.
   //
   // Under FPEncoding::BV, where an FP value is its bit pattern, an
