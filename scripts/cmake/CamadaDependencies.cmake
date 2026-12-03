@@ -125,10 +125,10 @@ set(CAMADA_CADICAL_LIB "${CAMADA_CADICAL_PREFIX}/lib/libcadical.a")
 set(CAMADA_CADICAL_SRC_DIR
     "${CAMADA_DEPS_SRC_DIR}/cadical-${_camada_cadical_tag}")
 set(CAMADA_BITWUZLA_GIT_TAG
-    "0.11.0"
+    "0.11.1"
     CACHE STRING "Bitwuzla tag used when building it from source")
 set(CAMADA_BITWUZLA_SHA256
-    "97d916f5d5fbc79a39ad3d3f95b4871de0fb20d001045289a414826873821d41"
+    "592d0b33ac73f817df6a394b00d3483a2d3424f86527dc0caed5b7f5c23578fb"
     CACHE STRING "Expected SHA256 of the Bitwuzla source archive")
 
 # Bitwuzla is always built from source (see camada_setup_bitwuzla), so there is
