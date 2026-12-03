@@ -245,6 +245,26 @@ if(_camada_backend_link_libs)
     target_link_libraries(
       ${LIBRARY_TARGET_NAME}
       PUBLIC "$<LINK_GROUP:RESCAN,${_camada_backend_link_libs}>")
+  elseif(BUILD_SHARED_LIBS AND NOT MSVC)
+    # A shared Camada absorbs the static backends, so those stay private: passed
+    # on, they made GNU ld pull backend archive members into each consumer just
+    # for the inline libstdc++ symbols they define, dragging in Bitwuzla and its
+    # MPFR after the GMP it needs. Shared backends (Z3, Yices) stay public, for
+    # consumers that call their APIs directly. MSVC is left out because its
+    # import libraries share the static suffix.
+    foreach(_camada_lib IN LISTS _camada_backend_link_libs)
+      set(_camada_lib_scope PUBLIC)
+      if(TARGET "${_camada_lib}")
+        get_target_property(_camada_lib_type "${_camada_lib}" TYPE)
+        if(_camada_lib_type STREQUAL "STATIC_LIBRARY")
+          set(_camada_lib_scope PRIVATE)
+        endif()
+      elseif(_camada_lib MATCHES "\\${CMAKE_STATIC_LIBRARY_SUFFIX}$")
+        set(_camada_lib_scope PRIVATE)
+      endif()
+      target_link_libraries(${LIBRARY_TARGET_NAME} ${_camada_lib_scope}
+                            "${_camada_lib}")
+    endforeach()
   else()
     target_link_libraries(${LIBRARY_TARGET_NAME}
                           PUBLIC ${_camada_backend_link_libs})
