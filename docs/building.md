@@ -64,7 +64,7 @@ When CMake downloads dependencies itself:
   static link drops, and so does not use a shared `libz3` it happens to find.
   `CAMADA_Z3_BUILD_TYPE` (default `Release`) sets the build type of that Z3,
   independently of Camada's. Windows uses the prebuilt `z3-5.5.0` archive.
-- `CVC5` uses a source build from `cvc5-1.4.2`.
+- `CVC5` uses a source build from `cvc5-1.5.0`.
 - `CaDiCaL` uses a source build, shared by CVC5 and STP: they link one copy,
   because two copies built with different flags disagree on
   `CaDiCaL::Internal`'s layout. Bitwuzla needs CaDiCaL 3, which CVC5 does not

@@ -66,10 +66,10 @@ set(CAMADA_Z3_WINDOWS_X86_64_URL
     CACHE STRING
           "URL used to download the prebuilt Z3 archive for Windows x86_64")
 set(CAMADA_CVC5_GIT_TAG
-    "cvc5-1.4.2"
+    "cvc5-1.5.0"
     CACHE STRING "CVC5 tag built from source against the shared CaDiCaL")
 set(CAMADA_CVC5_SHA256
-    "795099b277bfa79a3c9a11c8d3fec780452031dc89ddcc170003963aa3521343"
+    "3a3b2de68c7600acafa5cb11af441f0055c6d338c97ac1266a48fd4e7da9b57f"
     CACHE STRING "Expected SHA256 of the CVC5 source archive")
 # Baked into cadiback's config.hpp, which Camada writes itself; see
 # camada_setup_cryptominisat_solver_deps.
