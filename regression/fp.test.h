@@ -1329,6 +1329,38 @@ inline void fp_to_fp_subnormal_source(const camada::SMTSolverRef &solver) {
   }
 }
 
+// An undefined fp.to_sbv / fp.to_ubv result is unspecified but a function of
+// the operand. The BV encoding used one fresh symbol per target width, which
+// forced every undefined conversion in a formula to agree.
+inline void
+fp_to_bv_unspecified_is_per_operand(const camada::SMTSolverRef &solver) {
+  const camada::FPEncoding Enc = camada::FPEncoding::BV;
+  const auto fp = [&](const char *Bits) {
+    return solver->mkFPFromBin(Bits, 5, Enc);
+  };
+  const char *QNaN = "0111111000000000", *PNaN = "0111111000000001",
+             *PInf = "0111110000000000", *Big1 = "0110001111010000",     // 1000
+                                             *Big2 = "0110011111010000"; // 2000
+  for (bool Signed : {true, false}) {
+    const auto cvt = [&](const char *Bits) {
+      return Signed ? solver->mkFPToSBV(fp(Bits), 8)
+                    : solver->mkFPToUBV(fp(Bits), 8);
+    };
+    INFO((Signed ? "fp.to_sbv" : "fp.to_ubv"));
+    // Different undefined operands may give different results.
+    solver->reset();
+    solver->addConstraint(solver->mkNot(solver->mkEqual(cvt(QNaN), cvt(PInf))));
+    REQUIRE(solver->check() == camada::CheckResult::SAT);
+    solver->reset();
+    solver->addConstraint(solver->mkNot(solver->mkEqual(cvt(Big1), cvt(Big2))));
+    REQUIRE(solver->check() == camada::CheckResult::SAT);
+    // SMT-LIB has one NaN, so NaN payloads do not split the result.
+    solver->reset();
+    solver->addConstraint(solver->mkNot(solver->mkEqual(cvt(QNaN), cvt(PNaN))));
+    REQUIRE(solver->check() == camada::CheckResult::UNSAT);
+  }
+}
+
 // A BV-encoded rounding mode is three bits wide, so without an axiom codes
 // 5 to 7 acted as a sixth mode: a symbol could differ from all five.
 inline void bv_rm_symbol_domain(const camada::SMTSolverRef &solver) {
