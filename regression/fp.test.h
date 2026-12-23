@@ -1329,6 +1329,56 @@ inline void fp_to_fp_subnormal_source(const camada::SMTSolverRef &solver) {
   }
 }
 
+// Formats whose exponent is wider than the significand. addCore padded its
+// shift amount with 2*(sbits+3) - ebits zero bits and the rounder with
+// 2*(sbits+4) - (ebits+2), so (12,2) built a zero-width sort and 16-bit
+// exponents wrapped to a huge width; every rounded operation aborted.
+inline void fp_wide_exponent_formats(const camada::SMTSolverRef &solver) {
+  const camada::FPEncoding Enc = camada::FPEncoding::BV;
+  using camada::SMTExprRef;
+  for (unsigned E : {12u, 16u, 32u}) {
+    // +-1.f * 2^k with a 2-bit fraction: biased exponent is bias + k.
+    const auto val = [&](unsigned K, const char *Frac) {
+      std::string Exp;
+      const unsigned long long Biased = (1ULL << (E - 1)) - 1 + K;
+      for (int I = E - 1; I >= 0; --I)
+        Exp += (Biased >> I) & 1 ? '1' : '0';
+      return std::string("0") + Exp + Frac;
+    };
+    const auto fp = [&](const std::string &B) {
+      return solver->mkFPFromBin(B, E, Enc);
+    };
+    const std::string One = val(0, "00"), Two = val(1, "00"),
+                      Three = val(1, "10"), Four = val(2, "00");
+    auto rm = [&] { return solver->mkRM(camada::RM::ROUND_TO_EVEN, Enc); };
+    const std::vector<std::pair<std::function<SMTExprRef()>, std::string>>
+        Cases = {
+            {[&] { return solver->mkFPAdd(fp(One), fp(Two), rm()); }, Three},
+            {[&] { return solver->mkFPSub(fp(Three), fp(One), rm()); }, Two},
+            {[&] { return solver->mkFPMul(fp(Two), fp(Two), rm()); }, Four},
+            {[&] { return solver->mkFPDiv(fp(Four), fp(Two), rm()); }, Two},
+            {[&] { return solver->mkFPSqrt(fp(Four), rm()); }, Two},
+            {[&] { return solver->mkFPFMA(fp(One), fp(Two), fp(One), rm()); },
+             Three},
+            {[&] { return solver->mkFPRem(fp(Three), fp(Two)); },
+             "1" + val(0, "00").substr(1)}, // 3 rem 2 = -1 (ties to even q=2)
+            {[&] {
+               return solver->mkUBVToFP(solver->mkBVFromDec(3, 8),
+                                        solver->mkFPSort(E, 2, Enc), rm());
+             },
+             Three},
+        };
+    for (std::size_t I = 0; I < Cases.size(); ++I) {
+      solver->reset();
+      INFO("ebits " << E << " case " << I);
+      solver->addConstraint(
+          solver->mkNot(solver->mkEqual(solver->mkIEEEFPToBV(Cases[I].first()),
+                                        solver->mkBVFromBin(Cases[I].second))));
+      REQUIRE(solver->check() == camada::CheckResult::UNSAT);
+    }
+  }
+}
+
 // Edge cases that SymFPU fixed in 2026: 1-bit bit-vector conversions,
 // fp.to_fp that drops exactly one significand bit or grows the significand
 // while shrinking the exponent, and a subnormal square root in a format whose
