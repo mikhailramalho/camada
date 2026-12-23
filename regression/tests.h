@@ -576,6 +576,7 @@ inline void tests_fp(const camada::SMTSolverRef &solver) {
   RESETANDTEST(fp_nan_payload_propagation);
   RESETANDTEST(fp_to_fp_nan_payload);
   RESETANDTEST(fp_to_fp_subnormal_source);
+  RESETANDTEST(fp_wide_exponent_formats);
   RESETANDTEST(fp_sort_width_accessors);
   RESETANDARGTEST(rm_model_value, NativeFP);
   RESETANDARGTEST(rm_model_value, BVFP);
