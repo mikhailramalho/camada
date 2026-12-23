@@ -1919,9 +1919,22 @@ SMTExprRef SMTSolverImpl::mkToBV(const SMTExprRef &Exp, bool isSigned,
 
   // NaN, Inf, or negative (except -0) -> unspecified
   SMTExprRef c1 = mkOr(x_is_nan, x_is_inf);
-  // Reserved name, so no user symbol can be this variable.
-  SMTExprRef unspec_v = mkSymbolUnchecked(
-      "__CAMADA_unspec_fp" + std::to_string(ToWidth), mkBVSort(ToWidth));
+  // SMT-LIB leaves the result unspecified but still a function of the
+  // operand: equal operands give equal results, different ones may differ.
+  // One fresh symbol per width would force every undefined conversion in the
+  // formula to agree. Read it from an array indexed by the operand's bits
+  // instead (arrays work on every backend; uninterpreted functions do not),
+  // with every NaN on one index since SMT-LIB has a single NaN. Reserved
+  // name, so no user symbol can be this array.
+  unsigned from_w = ebits + sbits; // sbits counts the hidden bit
+  SMTExprRef canon_nan = mkIEEEFPToBV(mkFPNaN(*this, ebits, sbits, false));
+  SMTExprRef index = mkIte(x_is_nan, canon_nan, mkIEEEFPToBV(Exp));
+  SMTExprRef unspec_fn = mkSymbolUnchecked(
+      std::string("__CAMADA_unspec_fp_to_") + (isSigned ? "s" : "u") + "bv" +
+          std::to_string(ebits) + "_" + std::to_string(sbits) + "_" +
+          std::to_string(ToWidth),
+      mkArraySort(mkBVSort(from_w), mkBVSort(ToWidth)));
+  SMTExprRef unspec_v = mkArraySelect(unspec_fn, index);
   const SMTExprRef &v1 = unspec_v;
 
   // +-0 -> 0
