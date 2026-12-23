@@ -2081,16 +2081,22 @@ SMTExprRef SMTSolverImpl::mkFPToIntegralImpl(const SMTExprRef &From,
   SMTExprRef none = mkFPOne(*this, ebits, sbits, true);
   SMTExprRef xone = mkIte(sgn_eq_1, none, pone);
 
+  // The half/tie tests need the true exponent. For a subnormal, unpack
+  // returns the format's minimum exponent and shifts the significand left by
+  // a_lz, so the true exponent is a_exp - a_lz. With 2 exponent bits the
+  // minimum exponent is 0, and comparing it unadjusted would round every
+  // subnormal to +-1 in the nearest modes (Z3 7fe3c16d7, Z3Prover/z3#11139).
+  SMTExprRef real_exp = mkBVSub(mkBVSignExt(a_exp, 1), mkBVZeroExt(a_lz, 1));
   SMTExprRef pow_2_sbitsm1 =
       mkBVFromBin(pow2Bits(sbits - 1, 0, false, sbits), sbits);
-  SMTExprRef m1 = mkBVNeg(mkBVFromDec(1, ebits));
+  SMTExprRef m1 = mkBVNeg(mkBVFromDec(1, ebits + 1));
   SMTExprRef t1 = mkEqual(a_sig, pow_2_sbitsm1);
-  SMTExprRef t2 = mkEqual(a_exp, m1);
+  SMTExprRef t2 = mkEqual(real_exp, m1);
   SMTExprRef tie = mkAnd(t1, t2);
 
   SMTExprRef c421 = mkAnd(tie, rm_is_rte);
   SMTExprRef c422 = mkAnd(tie, rm_is_rta);
-  SMTExprRef c423 = mkBVSle(a_exp, mkBVNeg(mkBVFromDec(2, ebits)));
+  SMTExprRef c423 = mkBVSle(real_exp, mkBVNeg(mkBVFromDec(2, ebits + 1)));
 
   SMTExprRef v42 = xone;
   v42 = mkIte(c423, xzero, v42);
