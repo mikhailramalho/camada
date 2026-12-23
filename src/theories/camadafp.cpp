@@ -1049,8 +1049,6 @@ static inline void addCore(SMTSolver &S, unsigned int SWidth,
                            const SMTExprRef &DSgn, const SMTExprRef &DSig,
                            const SMTExprRef &DExp, SMTExprRef &ResSgn,
                            SMTExprRef &ResSig, SMTExprRef &ResExp) {
-  assert(SWidth >= EWidth);
-
   // c/d are now such that c_exp >= d_exp.
   SMTExprRef exp_delta = S.mkBVSub(CExp, DExp);
 
@@ -1070,9 +1068,10 @@ static inline void addCore(SMTSolver &S, unsigned int SWidth,
   // Alignment shift with sticky bit computation.
   SMTExprRef big_d_sig = S.mkBVConcat(new_DSig, S.mkBVFromDec(0, SWidth + 3));
 
-  SMTExprRef shifted_big = S.mkBVLshr(
-      big_d_sig,
-      S.mkBVConcat(S.mkBVFromDec(0, (2 * (SWidth + 3)) - EWidth), exp_delta));
+  // exp_delta is capped at SWidth + 2 whenever EWidth could hold more, so it
+  // fits the shifter even when the exponent is wider than the significand.
+  SMTExprRef shifted_big =
+      S.mkBVLshr(big_d_sig, fitBVZeroExt(S, exp_delta, 2 * (SWidth + 3)));
   SMTExprRef shifted_d_sig =
       S.mkBVExtract((2 * (SWidth + 3) - 1), (SWidth + 3), shifted_big);
 
@@ -2094,16 +2093,22 @@ SMTExprRef SMTSolverImpl::mkFPToIntegralImpl(const SMTExprRef &From,
   SMTExprRef none = mkFPOne(*this, ebits, sbits, true);
   SMTExprRef xone = mkIte(sgn_eq_1, none, pone);
 
+  // The half/tie tests need the true exponent. For a subnormal, unpack
+  // returns the format's minimum exponent and shifts the significand left by
+  // a_lz, so the true exponent is a_exp - a_lz. With 2 exponent bits the
+  // minimum exponent is 0, and comparing it unadjusted would round every
+  // subnormal to +-1 in the nearest modes (Z3 7fe3c16d7, Z3Prover/z3#11139).
+  SMTExprRef real_exp = mkBVSub(mkBVSignExt(a_exp, 1), mkBVZeroExt(a_lz, 1));
   SMTExprRef pow_2_sbitsm1 =
       mkBVFromBin(pow2Bits(sbits - 1, 0, false, sbits), sbits);
-  SMTExprRef m1 = mkBVNeg(mkBVFromDec(1, ebits));
+  SMTExprRef m1 = mkBVNeg(mkBVFromDec(1, ebits + 1));
   SMTExprRef t1 = mkEqual(a_sig, pow_2_sbitsm1);
-  SMTExprRef t2 = mkEqual(a_exp, m1);
+  SMTExprRef t2 = mkEqual(real_exp, m1);
   SMTExprRef tie = mkAnd(t1, t2);
 
   SMTExprRef c421 = mkAnd(tie, rm_is_rte);
   SMTExprRef c422 = mkAnd(tie, rm_is_rta);
-  SMTExprRef c423 = mkBVSle(a_exp, mkBVNeg(mkBVFromDec(2, ebits)));
+  SMTExprRef c423 = mkBVSle(real_exp, mkBVNeg(mkBVFromDec(2, ebits + 1)));
 
   SMTExprRef v42 = xone;
   v42 = mkIte(c423, xzero, v42);
@@ -2352,10 +2357,14 @@ SMTExprRef SMTSolverImpl::round(const SMTExprRef &R, const SMTExprRef &Sgn,
   SMTExprRef sigma_lt_zero = mkBVSle(sigma, mkBVFromDec(-1, sigma_size));
 
   SMTExprRef sig_ext = mkBVConcat(Sig, mkBVFromDec(0, sig_size));
-  SMTExprRef rs_sig = mkBVLshr(
-      sig_ext, mkBVZeroExt(sigma_neg_capped, 2 * sig_size - sigma_size));
+  // Both amounts fit the shifter: the right shift is capped at SWidth + 2,
+  // and the left one is only used when sigma >= 0, where it is at most the
+  // leading-zero count of Sig. Fitting rather than padding keeps formats
+  // whose exponent is wider than 2 * sig_size encodable.
+  SMTExprRef rs_sig =
+      mkBVLshr(sig_ext, fitBVZeroExt(*this, sigma_neg_capped, 2 * sig_size));
   SMTExprRef ls_sig =
-      mkBVShl(sig_ext, mkBVZeroExt(sigma, 2 * sig_size - sigma_size));
+      mkBVShl(sig_ext, fitBVZeroExt(*this, sigma, 2 * sig_size));
   SMTExprRef big_sh_sig = mkIte(sigma_lt_zero, rs_sig, ls_sig);
   assert(big_sh_sig->getWidth() == 2 * sig_size);
 

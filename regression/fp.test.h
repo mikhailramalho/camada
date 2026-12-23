@@ -1361,6 +1361,174 @@ fp_to_bv_unspecified_is_per_operand(const camada::SMTSolverRef &solver) {
   }
 }
 
+// Formats whose exponent is wider than the significand. addCore padded its
+// shift amount with 2*(sbits+3) - ebits zero bits and the rounder with
+// 2*(sbits+4) - (ebits+2), so (12,2) built a zero-width sort and 16-bit
+// exponents wrapped to a huge width; every rounded operation aborted.
+inline void fp_wide_exponent_formats(const camada::SMTSolverRef &solver) {
+  const camada::FPEncoding Enc = camada::FPEncoding::BV;
+  using camada::SMTExprRef;
+  for (unsigned E : {12u, 16u, 32u}) {
+    // +-1.f * 2^k with a 2-bit fraction: biased exponent is bias + k.
+    const auto val = [&](unsigned K, const char *Frac) {
+      std::string Exp;
+      const unsigned long long Biased = (1ULL << (E - 1)) - 1 + K;
+      for (int I = E - 1; I >= 0; --I)
+        Exp += (Biased >> I) & 1 ? '1' : '0';
+      return std::string("0") + Exp + Frac;
+    };
+    const auto fp = [&](const std::string &B) {
+      return solver->mkFPFromBin(B, E, Enc);
+    };
+    const std::string One = val(0, "00"), Two = val(1, "00"),
+                      Three = val(1, "10"), Four = val(2, "00");
+    auto rm = [&] { return solver->mkRM(camada::RM::ROUND_TO_EVEN, Enc); };
+    const std::vector<std::pair<std::function<SMTExprRef()>, std::string>>
+        Cases = {
+            {[&] { return solver->mkFPAdd(fp(One), fp(Two), rm()); }, Three},
+            {[&] { return solver->mkFPSub(fp(Three), fp(One), rm()); }, Two},
+            {[&] { return solver->mkFPMul(fp(Two), fp(Two), rm()); }, Four},
+            {[&] { return solver->mkFPDiv(fp(Four), fp(Two), rm()); }, Two},
+            {[&] { return solver->mkFPSqrt(fp(Four), rm()); }, Two},
+            {[&] { return solver->mkFPFMA(fp(One), fp(Two), fp(One), rm()); },
+             Three},
+            {[&] { return solver->mkFPRem(fp(Three), fp(Two)); },
+             "1" + val(0, "00").substr(1)}, // 3 rem 2 = -1 (ties to even q=2)
+            {[&] {
+               return solver->mkUBVToFP(solver->mkBVFromDec(3, 8),
+                                        solver->mkFPSort(E, 2, Enc), rm());
+             },
+             Three},
+        };
+    for (std::size_t I = 0; I < Cases.size(); ++I) {
+      solver->reset();
+      INFO("ebits " << E << " case " << I);
+      solver->addConstraint(
+          solver->mkNot(solver->mkEqual(solver->mkIEEEFPToBV(Cases[I].first()),
+                                        solver->mkBVFromBin(Cases[I].second))));
+      REQUIRE(solver->check() == camada::CheckResult::UNSAT);
+    }
+  }
+}
+
+// Edge cases that SymFPU fixed in 2026: 1-bit bit-vector conversions,
+// fp.to_fp that drops exactly one significand bit or grows the significand
+// while shrinking the exponent, and a subnormal square root in a format whose
+// significand is wide for its exponent. Native Z3 gets the last two cases
+// wrong (Z3Prover/z3#11379, closed as not planned), so the expected bits are
+// worked out by hand.
+inline void fp_conversion_edge_cases(const camada::SMTSolverRef &solver) {
+  const camada::FPEncoding Enc = camada::FPEncoding::BV;
+  using camada::RM;
+  using camada::SMTExprRef;
+  const auto fp = [&](const char *Bits, unsigned E) {
+    return solver->mkFPFromBin(Bits, E, Enc);
+  };
+  const auto rm = [&](RM M) { return solver->mkRM(M, Enc); };
+  const auto sort = [&](unsigned E, unsigned S) {
+    return solver->mkFPSort(E, S, Enc);
+  };
+  const auto bits = [&](const SMTExprRef &X) {
+    return solver->mkIEEEFPToBV(X);
+  };
+  const char *One16 = "0011110000000001";    // binary16 1 + 2^-10
+  const char *Max16 = "0111101111111111";    // binary16 65504
+  const char *Tiny16 = "0000000000000001";   // binary16 2^-24
+  const char *Tiny412 = "00000000000000001"; // (4,12) 2^-18
+  struct Case {
+    const char *What;
+    std::function<SMTExprRef()> Make;
+    const char *Want;
+  };
+  const Case Cases[] = {
+      {"sbv #b1 -> binary16",
+       [&] {
+         return bits(solver->mkSBVToFP(solver->mkBVFromBin("1"), sort(5, 10),
+                                       rm(RM::ROUND_TO_EVEN)));
+       },
+       "1011110000000000"},
+      {"sbv #b0 -> binary16",
+       [&] {
+         return bits(solver->mkSBVToFP(solver->mkBVFromBin("0"), sort(5, 10),
+                                       rm(RM::ROUND_TO_EVEN)));
+       },
+       "0000000000000000"},
+      {"ubv #b1 -> binary16",
+       [&] {
+         return bits(solver->mkUBVToFP(solver->mkBVFromBin("1"), sort(5, 10),
+                                       rm(RM::ROUND_TO_EVEN)));
+       },
+       "0011110000000000"},
+      {"to_ubv 1.0, width 1",
+       [&] { return solver->mkFPToUBV(fp("0011110000000000", 5), 1); }, "1"},
+      {"to_ubv 0.0, width 1",
+       [&] { return solver->mkFPToUBV(fp("0000000000000000", 5), 1); }, "0"},
+      // Dropping one bit leaves 1 + 2^-10 halfway between neighbours.
+      {"(5,10) -> (5,9) RNE",
+       [&] {
+         return bits(
+             solver->mkFPToFP(fp(One16, 5), sort(5, 9), rm(RM::ROUND_TO_EVEN)));
+       },
+       "001111000000000"},
+      {"(5,10) -> (5,9) RTP",
+       [&] {
+         return bits(solver->mkFPToFP(fp(One16, 5), sort(5, 9),
+                                      rm(RM::ROUND_TO_PLUS_INF)));
+       },
+       "001111000000001"},
+      // (4,12) tops out below 256 and bottoms out at 2^-18.
+      {"(5,10) -> (4,12) 65504 RNE",
+       [&] {
+         return bits(solver->mkFPToFP(fp(Max16, 5), sort(4, 12),
+                                      rm(RM::ROUND_TO_EVEN)));
+       },
+       "01111000000000000"},
+      {"(5,10) -> (4,12) 65504 RTZ",
+       [&] {
+         return bits(solver->mkFPToFP(fp(Max16, 5), sort(4, 12),
+                                      rm(RM::ROUND_TO_ZERO)));
+       },
+       "01110111111111111"},
+      {"(5,10) -> (4,12) 2^-24 RNE",
+       [&] {
+         return bits(solver->mkFPToFP(fp(Tiny16, 5), sort(4, 12),
+                                      rm(RM::ROUND_TO_EVEN)));
+       },
+       "00000000000000000"},
+      {"(5,10) -> (4,12) 2^-24 RTP",
+       [&] {
+         return bits(solver->mkFPToFP(fp(Tiny16, 5), sort(4, 12),
+                                      rm(RM::ROUND_TO_PLUS_INF)));
+       },
+       "00000000000000001"},
+      // sqrt(2^-18) = 2^-9, a subnormal of (4,12).
+      {"sqrt (4,12) 2^-18",
+       [&] {
+         return bits(solver->mkFPSqrt(fp(Tiny412, 4), rm(RM::ROUND_TO_EVEN)));
+       },
+       "00000001000000000"},
+      {"(4,12) 2^-18 -> (3,2) RNE",
+       [&] {
+         return bits(solver->mkFPToFP(fp(Tiny412, 4), sort(3, 2),
+                                      rm(RM::ROUND_TO_EVEN)));
+       },
+       "000000"},
+      {"(4,12) 2^-18 -> (3,2) RTP",
+       [&] {
+         return bits(solver->mkFPToFP(fp(Tiny412, 4), sort(3, 2),
+                                      rm(RM::ROUND_TO_PLUS_INF)));
+       },
+       "000001"},
+  };
+  for (const Case &C : Cases) {
+    solver->reset();
+    INFO(C.What);
+    solver->addConstraint(
+        solver->mkNot(solver->mkEqual(C.Make(), solver->mkBVFromBin(C.Want))));
+    REQUIRE(solver->check() == camada::CheckResult::UNSAT);
+  }
+}
+
 // A BV-encoded rounding mode is three bits wide, so without an axiom codes
 // 5 to 7 acted as a sixth mode: a symbol could differ from all five.
 inline void bv_rm_symbol_domain(const camada::SMTSolverRef &solver) {
