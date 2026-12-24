@@ -815,14 +815,14 @@ SMTExprRef CVC5Solver::mkFPIsZeroImpl(const SMTExprRef &Exp) {
 
 SMTExprRef CVC5Solver::mkFPIsNegativeImpl(const SMTExprRef &Exp) {
   return makeExprRef<CVC5Expr>(
-      SMTExprKind::FPIsNegative, &Context, mkBoolSort(),
+      SMTExprKind::FPIsNegative, &*Context, mkBoolSort(),
       Terms.mkTerm(cvc5::Kind::FLOATINGPOINT_IS_NEG,
                    {toSolverExpr<CVC5Expr>(*Exp).Expr}));
 }
 
 SMTExprRef CVC5Solver::mkFPIsPositiveImpl(const SMTExprRef &Exp) {
   return makeExprRef<CVC5Expr>(
-      SMTExprKind::FPIsPositive, &Context, mkBoolSort(),
+      SMTExprKind::FPIsPositive, &*Context, mkBoolSort(),
       Terms.mkTerm(cvc5::Kind::FLOATINGPOINT_IS_POS,
                    {toSolverExpr<CVC5Expr>(*Exp).Expr}));
 }

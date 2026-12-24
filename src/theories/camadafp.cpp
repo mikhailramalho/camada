@@ -618,12 +618,12 @@ SMTExprRef SMTSolverImpl::mkFPIsNegativeImpl(const SMTExprRef &Exp) {
   // NaN has no sign in SMT-LIB: it is neither negative nor positive, so the
   // sign bit alone is not enough.
   SMTExprRef result = mkAnd(mkNot(mkFPIsNaN(Exp)), mkIsNeg(*this, Exp));
-  return rewrapExprImpl(*result, result->Sort, SMTExprKind::FPIsNegative);
+  return rewrapAs(result, SMTExprKind::FPIsNegative);
 }
 
 SMTExprRef SMTSolverImpl::mkFPIsPositiveImpl(const SMTExprRef &Exp) {
   SMTExprRef result = mkAnd(mkNot(mkFPIsNaN(Exp)), mkIsPos(*this, Exp));
-  return rewrapExprImpl(*result, result->Sort, SMTExprKind::FPIsPositive);
+  return rewrapAs(result, SMTExprKind::FPIsPositive);
 }
 
 SMTExprRef SMTSolverImpl::mkFPMulImpl(const SMTExprRef &LHS,
