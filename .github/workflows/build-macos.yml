@@ -7,10 +7,21 @@ on:
   pull_request:
     branches:
     - master
+    # closed only joins the concurrency group below, cancelling the pull
+    # request's runs once it is merged or closed; every job skips it.
+    types: [opened, synchronize, reopened, closed]
+
+
+# A new push to a pull request cancels its older run; pushes to master each get
+# their own group, so they always finish and save their caches.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
 
   build:
+    if: github.event.action != 'closed'
     runs-on: macos-15
     steps:
     - uses: actions/checkout@v4
@@ -31,7 +42,7 @@ jobs:
         path: |
           build/deps
           build/_deps
-        key: ${{ runner.os }}-deps-${{ hashFiles('scripts/cmake/CamadaDependencies.cmake') }}
+        key: ${{ runner.os }}-deps-${{ hashFiles('scripts/cmake/CamadaDependencies.cmake', 'scripts/cmake/patches/**') }}
         # No prefix fallback: an exact-key miss rebuilds every dependency from
         # scratch. The fallback used to restore the newest previous tree, but a
         # restored tree satisfies find_package and the minimum-version floor, so

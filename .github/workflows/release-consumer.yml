@@ -17,9 +17,20 @@ on:
   pull_request:
     branches:
     - master
+    # closed only joins the concurrency group below, cancelling the pull
+    # request's runs once it is merged or closed; every job skips it.
+    types: [opened, synchronize, reopened, closed]
+
+
+# A new push to a pull request cancels its older run; pushes to master each get
+# their own group, so they always finish and save their caches.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   linux:
+    if: github.event.action != 'closed'
     strategy:
       fail-fast: false
       matrix:
@@ -31,8 +42,15 @@ jobs:
     - name: Install Dependencies
       run: sudo apt-get update && sudo apt-get install -y cmake linux-libc-dev meson ninja-build gperf doxygen pkg-config libgmp-dev libmpfr-dev python3
 
+    # release.py wipes its build dir, so keep the solver builds outside it.
+    - name: Cache deps
+      uses: actions/cache@v4
+      with:
+        path: release-deps
+        key: ${{ runner.os }}${{ runner.arch == 'ARM64' && '-ARM64' || '' }}-release-deps-${{ hashFiles('scripts/cmake/CamadaDependencies.cmake', 'scripts/cmake/patches/**') }}
+
     - name: Generate release
-      run: python3 ./scripts/release.py
+      run: CAMADA_DEPS_DIR=$PWD/release-deps python3 ./scripts/release.py
 
     - name: Configure consumer
       run: cmake -S scripts/release-consumer -B scripts/release-consumer/build -GNinja -DCMAKE_PREFIX_PATH=$PWD/release
@@ -44,6 +62,7 @@ jobs:
       run: ctest --test-dir scripts/release-consumer/build --parallel 4 --output-on-failure
 
   windows:
+    if: github.event.action != 'closed'
     name: Windows release consumer
     runs-on: windows-latest
     steps:
@@ -66,6 +85,7 @@ jobs:
       run: ctest --test-dir scripts/release-consumer/build -C Release --parallel 4 --output-on-failure
 
   macos:
+    if: github.event.action != 'closed'
     name: macOS release consumer
     runs-on: macos-15
     steps:
@@ -81,8 +101,14 @@ jobs:
         echo "LDFLAGS=-L$(brew --prefix gmp)/lib" >> $GITHUB_ENV
         echo "PKG_CONFIG_PATH=$(brew --prefix gmp)/lib/pkgconfig:$(brew --prefix zlib)/lib/pkgconfig" >> $GITHUB_ENV
 
+    - name: Cache deps
+      uses: actions/cache@v4
+      with:
+        path: release-deps
+        key: ${{ runner.os }}-release-deps-${{ hashFiles('scripts/cmake/CamadaDependencies.cmake', 'scripts/cmake/patches/**') }}
+
     - name: Generate release
-      run: python3 ./scripts/release.py
+      run: CAMADA_DEPS_DIR=$PWD/release-deps python3 ./scripts/release.py
 
     - name: Configure consumer
       # `-L$(brew --prefix)/lib` makes -lgmp / -lmpfr resolvable: Homebrew
@@ -96,6 +122,7 @@ jobs:
       run: ctest --test-dir scripts/release-consumer/build --parallel 4 --output-on-failure
 
   subproject:
+    if: github.event.action != 'closed'
     name: macOS subproject consumer
     runs-on: macos-15
     steps:

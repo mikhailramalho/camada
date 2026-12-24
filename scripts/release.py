@@ -87,6 +87,10 @@ if __name__ == '__main__':
 
     curr_dir = os.getcwd()
     release_build_dir = Path("./.build-release")
+    # The build dir is wiped below; CI keeps the solver builds elsewhere
+    # (CAMADA_DEPS_DIR) and caches them, so a run does not rebuild them all.
+    deps_dir = Path(os.environ.get("CAMADA_DEPS_DIR") or
+                    release_build_dir / "deps").absolute()
     is_windows = sys.platform == "win32"
 
     check_root_dir()
@@ -125,6 +129,7 @@ if __name__ == '__main__':
         # the matching layout automatically. Debug/CI builds keep the
         # default checked 24-byte handles with stale-use detection.
         "-DCAMADA_CHECKED_HANDLES=OFF",
+        f"-DCAMADA_DEPS_DIR={deps_dir}",
     ]
 
     if is_windows:
@@ -160,7 +165,7 @@ if __name__ == '__main__':
     os.chdir(curr_dir)
 
     release_lib_dir = "./release/lib"
-    deps_install_dir = str(release_build_dir / "deps" / "install")
+    deps_install_dir = str(deps_dir / "install")
 
     solver_archives = []
     if not is_windows:
@@ -182,7 +187,7 @@ if __name__ == '__main__':
         solver_archives.extend(
             copy_release_dependency(
                 "lib/libcadical.a",
-                str(release_build_dir / "deps" / "cadical"),
+                str(deps_dir / "cadical"),
                 release_lib_dir))
     if is_windows:
         # Z3 on Windows ships `bin/libz3.lib` (import lib) and
@@ -225,7 +230,7 @@ if __name__ == '__main__':
     license_dir.mkdir()
     shutil.copy2("LICENSE", license_dir / "LICENSE")
     if not is_windows:
-        bitwuzla_copying = release_build_dir / "deps" / "install" / "COPYING"
+        bitwuzla_copying = deps_dir / "install" / "COPYING"
         if bitwuzla_copying.exists():
             shutil.copy2(bitwuzla_copying,
                          license_dir / "BITWUZLA_LICENSE.txt")
