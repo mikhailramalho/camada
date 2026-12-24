@@ -700,6 +700,7 @@ inline void tests_nesting(const camada::SMTSolverRef &solver) {
   RESETANDARGTEST(tuple_array_const_nested, LazyArrays);
   RESETANDARGTEST(nested_const_array_semantics, LazyArrays);
   RESETANDARGTEST(nested_const_array_survives_pop, LazyArrays);
+  RESETANDTEST(nested_array_values_report);
 }
 
 // The same nested constant-array shapes under the eager (native) lowering.
