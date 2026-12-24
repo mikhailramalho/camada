@@ -48,8 +48,8 @@ public:
 
   unsigned getWidthFromSolver() const override;
 
-  void dump() const override;
   void dump(std::string &Out) const override;
+  using SMTSort::dump;
 }; // end class YicesSort
 
 class YicesExpr : public SolverExpr<YicesContextRef, term_t> {
@@ -63,8 +63,8 @@ public:
   /// Comparison of Expr equality, not model equivalence.
   bool equal_to(SMTExpr const &Other) const override;
 
-  void dump() const override;
   void dump(std::string &Out) const override;
+  using SMTExpr::dump;
 }; // end class YicesExpr
 
 class YicesSolver : public SMTSolverImpl {
@@ -80,6 +80,8 @@ protected:
   void recreateContextWithConfig(const char *Logic,
                                  void (*Configure)(ctx_config_t *));
   void destroyContext();
+  /// Creates the context from ContextLogic and ContextConfigure.
+  void newContext();
 
   /// The logic and extra configuration the current context was created
   /// with, remembered so reset() recreates an equivalent context instead
@@ -283,6 +285,12 @@ protected:
 
   SMTResult<std::vector<SMTExprRef>> getUnsatAssumptionsImpl() override;
 
+  /// A Yices context holds only the theories its logic names, so Int/Real
+  /// arithmetic is available exactly when the logic Context was created with
+  /// includes it (QF_UFLIA, QF_LRA, QF_UFBVLIA, ...), not for every Yices
+  /// solver. The default QF_AUFBV context has none.
+  bool intRealArithmeticSupport() const override;
+  std::string noIntRealArithmeticMessage(const char *Feature) const override;
   bool quantifierSupport() const override { return false; }
   bool nativeFloatingPointSupport() const override { return false; }
   // Tracked natively, no creation-time opt-in.
@@ -290,10 +298,13 @@ protected:
   bool timeoutSupport() const override;
 
   void resetImpl() override;
+  bool renewSupport() const override { return true; }
+  void renewImpl() override;
   void pushImpl(unsigned nscopes) override;
   void popImpl(unsigned nscopes) override;
 
   std::string getSolverNameAndVersion() const override;
+  SolverKind getSolverKind() const override { return SolverKind::Yices; }
 
   void dumpImpl(std::string &Out) override;
 
@@ -303,19 +314,15 @@ protected:
   using TermVectort = std::vector<SMTExprRef>;
   TermVectort Assertions;
   std::vector<std::size_t> AssertionScopeSizes;
+  // Yices refuses to push an UNSAT context, so those frames are only
+  // counted. They always sit on top: the context stays UNSAT until a real pop.
+  unsigned UnsatPushes = 0;
 
 private:
   void releaseSymbolNames();
 
-  // SIGALRM-based per-check time limit (POSIX only): armTimeout installs a
-  // handler that calls yices_stop_search on this context and starts an
-  // interval timer from TimeoutMs; disarmTimeout cancels the timer and
-  // restores the previous handler. No-ops when TimeoutMs is 0.
-  void armTimeout();
-  void disarmTimeout();
-
   YicesContextRef Context = nullptr;
-  std::vector<std::string> NamedSymbols;
+  std::vector<term_t> NamedSymbols;
 
 }; // namespace camada
 

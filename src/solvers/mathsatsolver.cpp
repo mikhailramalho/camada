@@ -92,12 +92,6 @@ unsigned MathSATSort::getWidthFromSolver() const {
   return 1 + exp + sig;
 }
 
-void MathSATSort::dump() const {
-  std::string Out;
-  dump(Out);
-  std::fprintf(stderr, "%s", Out.c_str());
-}
-
 void MathSATSort::dump(std::string &Out) const {
   char *s = msat_type_repr(Sort);
   Out = s;
@@ -116,12 +110,6 @@ bool MathSATExpr::equal_to(SMTExpr const &Other) const {
   return msat_term_id(getTerm()) == msat_term_id(OtherExpr.getTerm());
 }
 
-void MathSATExpr::dump() const {
-  std::string Out;
-  dump(Out);
-  std::fprintf(stderr, "%s", Out.c_str());
-}
-
 void MathSATExpr::dump(std::string &Out) const {
   if (isDecl()) {
     char *name = msat_decl_get_name(getDecl());
@@ -138,7 +126,7 @@ void MathSATExpr::dump(std::string &Out) const {
 }
 
 MathSATSolver::MathSATSolver(const SolverConfig &SolverCfg)
-    : SMTSolverImpl(SolverCfg) {
+    : SMTSolverImpl(SolverCfg, SMTBackendKind::MathSAT) {
   Config =
       msat_create_default_config(logic().empty() ? "AUFBV" : logic().c_str());
   msat_set_option(Config, "model_generation", "true");
@@ -147,7 +135,7 @@ MathSATSolver::MathSATSolver(const SolverConfig &SolverCfg)
 }
 
 MathSATSolver::MathSATSolver(msat_config Config, const SolverConfig &SolverCfg)
-    : SMTSolverImpl(SolverCfg), Config(Config) {
+    : SMTSolverImpl(SolverCfg, SMTBackendKind::MathSAT), Config(Config) {
   initializeContext();
   initializeCommonSingletons();
 }
@@ -498,7 +486,7 @@ SMTExprRef MathSATSolver::mkArithModImpl(const SMTExprRef &LHS,
   const SMTExprRef &rhs_real = mkInt2Real(RHS);
   const SMTExprRef &q = mkReal2Int(mkArithDiv(lhs_real, rhs_real));
   SMTExprRef theExp = mkArithSub(LHS, mkArithMul(RHS, q));
-  return rewrapExprImpl(*theExp, theExp->Sort, SMTExprKind::ArithMod);
+  return rewrapAs(theExp, SMTExprKind::ArithMod);
 }
 
 SMTExprRef MathSATSolver::mkArithShlImpl(const SMTExprRef &LHS,
@@ -550,7 +538,7 @@ SMTExprRef MathSATSolver::mkIsIntImpl(const SMTExprRef &Exp) {
     return mkBool(true);
 
   SMTExprRef theExp = mkEqual(mkInt2Real(mkReal2Int(Exp)), Exp);
-  return rewrapExprImpl(*theExp, theExp->Sort, SMTExprKind::IsInt);
+  return rewrapAs(theExp, SMTExprKind::IsInt);
 }
 
 SMTExprRef MathSATSolver::mkInt2BVImpl(const SMTExprRef &Exp, unsigned Width) {
@@ -740,7 +728,7 @@ SMTExprRef MathSATSolver::mkFPRemImpl(const SMTExprRef &LHS,
 
   // And convert it back the right type
   SMTExprRef result = mkBVToIEEEFP(rem, LHS->Sort);
-  return rewrapExprImpl(*result, result->Sort, SMTExprKind::FPRem);
+  return rewrapAs(result, SMTExprKind::FPRem);
 }
 
 SMTExprRef MathSATSolver::mkFPAddImpl(const SMTExprRef &LHS,
@@ -771,24 +759,59 @@ SMTExprRef MathSATSolver::mkFPSqrtImpl(const SMTExprRef &Exp,
 SMTExprRef MathSATSolver::mkFPFMAImpl(const SMTExprRef &X, const SMTExprRef &Y,
                                       const SMTExprRef &Z,
                                       const SMTExprRef &R) {
-  // MathSAT does not support FMA, so convert to BVFP and call the fp_api
+  // MathSAT does not support FMA, so convert to BVFP and call the fp_api.
 
-  // To convert the rounding mode, we first need to generate the equalities in
-  // floating-point mode
-  const SMTExprRef &isNe =
-      mkEqual(R, mkRM(RM::ROUND_TO_EVEN, FPEncoding::Native));
-  const SMTExprRef &isPi =
-      mkEqual(R, mkRM(RM::ROUND_TO_PLUS_INF, FPEncoding::Native));
-  const SMTExprRef &isMi =
-      mkEqual(R, mkRM(RM::ROUND_TO_MINUS_INF, FPEncoding::Native));
-
-  // Now we want to generate the correct rounding mode encoded as a bitvector,
-  // so use the equalities previously generated in an ite chain
-  const SMTExprRef &roundingMode =
-      mkIte(isNe, mkBVFromDec(0, mkRMSort(FPEncoding::BV)),
-            mkIte(isPi, mkBVFromDec(2, mkRMSort(FPEncoding::BV)),
-                  mkIte(isMi, mkBVFromDec(3, mkRMSort(FPEncoding::BV)),
-                        mkBVFromDec(4, mkRMSort(FPEncoding::BV)))));
+  // Translate the native rounding mode into the BV encoding's 3-bit value.
+  // For a rounding-mode *constant* an ite chain over mkEqual(R, mkRM(...))
+  // must not be used: MathSAT builds those as atoms it never folds, and its
+  // model evaluator can report a false rounding-mode equality as true,
+  // selecting the wrong arm -- FMA then rounded the wrong way (RTP returned
+  // the round-down result). Identify a constant with the native predicates
+  // instead, the same route getRMImpl takes and for the same reason.
+  // A symbolic rounding mode matches none of them (mkRMSort is public, so
+  // the mode can be a symbol); it goes through the probes below.
+  const msat_term RTerm = toMathSATTerm(R);
+  const SMTSortRef BVRMSort = mkRMSort(FPEncoding::BV);
+  const auto bvRM = [&](RM Mode) {
+    return mkBVFromDec(static_cast<unsigned>(Mode), BVRMSort);
+  };
+  SMTExprRef roundingMode;
+  if (msat_term_is_fp_roundingmode_nearest_even(Context, RTerm))
+    roundingMode = bvRM(RM::ROUND_TO_EVEN);
+  else if (msat_term_is_fp_roundingmode_plus_inf(Context, RTerm))
+    roundingMode = bvRM(RM::ROUND_TO_PLUS_INF);
+  else if (msat_term_is_fp_roundingmode_minus_inf(Context, RTerm))
+    roundingMode = bvRM(RM::ROUND_TO_MINUS_INF);
+  else if (msat_term_is_fp_roundingmode_zero(Context, RTerm))
+    roundingMode = bvRM(RM::ROUND_TO_ZERO);
+  else {
+    // The probes cover four modes only: MathSAT has no round-to-away term
+    // at all (mkRMImpl fatalErrors on it, and there is no
+    // msat_make_fp_roundingmode_away). Assert that rather than leave the
+    // reader to infer it.
+    fatalErrorIf(nativeRoundToAwaySupport(),
+                 "MathSAT gained a native round-to-away mode: the rounding "
+                 "probes below need an RNA case, since RNA would take the "
+                 "RTP arm");
+    // Telling the modes apart with mkEqual(R, mkRM(...)) is sound, but
+    // MathSAT then builds broken models: with R equal to RTP and compared
+    // against RNE, it reports R as no mode at all and the FMA rounded down.
+    // Probe R with additions instead, whose results differ per mode.
+    // ponytail: three FP32 adders per symbolic-mode FMA; a narrower format
+    // would be cheaper if this ever shows up in a profile.
+    const auto fp = [&](float F) { return mkFP32(F, FPEncoding::Native); };
+    const auto rounds = [&](float A, float B, float Want) {
+      return mkFPEqual(mkFPAdd(fp(A), fp(B), R), fp(Want));
+    };
+    // A tie above 1.0 rounds up only under RTP; its negation rounds down
+    // only under RTN; three quarters of an ulp rounds up under RNE or RTP.
+    roundingMode = mkIte(
+        rounds(1.0f, 0x1p-24f, 1.0f + 0x1p-23f), bvRM(RM::ROUND_TO_PLUS_INF),
+        mkIte(rounds(-1.0f, -0x1p-24f, -1.0f - 0x1p-23f),
+              bvRM(RM::ROUND_TO_MINUS_INF),
+              mkIte(rounds(1.0f, 0x3p-25f, 1.0f + 0x1p-23f),
+                    bvRM(RM::ROUND_TO_EVEN), bvRM(RM::ROUND_TO_ZERO))));
+  }
 
   // We can call the conversion API directly here because the arguments were
   // already checked
@@ -797,7 +820,7 @@ SMTExprRef MathSATSolver::mkFPFMAImpl(const SMTExprRef &X, const SMTExprRef &Y,
 
   // And convert it back the right type
   SMTExprRef result = mkBVToIEEEFP(fma, X->Sort);
-  return rewrapExprImpl(*result, result->Sort, SMTExprKind::FPFMA);
+  return rewrapAs(result, SMTExprKind::FPFMA);
 }
 
 SMTExprRef MathSATSolver::mkFPLtImpl(const SMTExprRef &LHS,
@@ -907,10 +930,26 @@ SMTResult<RM> MathSATSolver::getRMImpl(const SMTExprRef &Exp) {
                   "MathSAT represents"};
 }
 
+// Reads a model value, reporting rather than handing back an error term.
+// MathSAT answers one for anything it cannot evaluate, and every consumer
+// below would otherwise pass it to a predicate or converter that segfaults.
+static SMTResult<msat_term> modelValueOf(msat_env Context,
+                                         const SMTExprRef &Exp) {
+  const msat_term Value = msat_get_model_value(Context, toMathSATTerm(Exp));
+  if (MSAT_ERROR_TERM(Value))
+    return SMTError{SMTErrorCode::InvalidModelValue, SMTBackendKind::MathSAT,
+                    "Failed to get a model value from MathSAT"};
+  return Value;
+}
+
 SMTResult<bool> MathSATSolver::getBoolImpl(const SMTExprRef &Exp) {
+  // A false rounding-mode equality is one of the values MathSAT answers with
+  // an error term, and the predicates below segfault on one.
+  SMTResult<msat_term> RawValue = modelValueOf(Context, Exp);
+  if (!RawValue)
+    return RawValue.error();
   const SMTExprRef &Value = makeExprRef<MathSATExpr>(
-      SMTExprKind::BoolConst, &Context, mkBoolSort(),
-      msat_get_model_value(Context, toMathSATTerm(Exp)));
+      SMTExprKind::BoolConst, &Context, mkBoolSort(), RawValue.value());
 
   if (msat_term_is_true(Context, toMathSATTerm(Value)))
     return true;
@@ -944,9 +983,11 @@ static inline void getMathSATModelRational(const SMTExprRef &t, mpq_t val) {
 }
 
 SMTResult<std::string> MathSATSolver::getBVInBinImpl(const SMTExprRef &Exp) {
-  const SMTExprRef &t = makeExprRef<MathSATExpr>(
-      Exp->getKind(), &Context, Exp->Sort,
-      msat_get_model_value(Context, toMathSATTerm(Exp)));
+  SMTResult<msat_term> Value = modelValueOf(Context, Exp);
+  if (!Value)
+    return Value.error();
+  const SMTExprRef &t = makeExprRef<MathSATExpr>(Exp->getKind(), &Context,
+                                                 Exp->Sort, Value.value());
   return getGMPVal(t);
 }
 
@@ -964,9 +1005,13 @@ SMTResult<std::string> MathSATSolver::getIntImpl(const SMTExprRef &Exp) {
 
   mpq_t val;
   mpq_init(val);
-  const SMTExprRef &t = makeExprRef<MathSATExpr>(
-      Exp->getKind(), &Context, Exp->Sort,
-      msat_get_model_value(Context, toMathSATTerm(Exp)));
+  SMTResult<msat_term> Value = modelValueOf(Context, Exp);
+  if (!Value) {
+    mpq_clear(val);
+    return Value.error();
+  }
+  const SMTExprRef &t = makeExprRef<MathSATExpr>(Exp->getKind(), &Context,
+                                                 Exp->Sort, Value.value());
   getMathSATModelRational(t, val);
   if (mpz_cmp_ui(mpq_denref(val), 1) != 0) {
     mpq_clear(val);
@@ -986,9 +1031,13 @@ SMTResult<std::pair<std::string, std::string>>
 MathSATSolver::getRationalImpl(const SMTExprRef &Exp) {
   mpq_t val;
   mpq_init(val);
-  const SMTExprRef &t = makeExprRef<MathSATExpr>(
-      Exp->getKind(), &Context, Exp->Sort,
-      msat_get_model_value(Context, toMathSATTerm(Exp)));
+  SMTResult<msat_term> Value = modelValueOf(Context, Exp);
+  if (!Value) {
+    mpq_clear(val);
+    return Value.error();
+  }
+  const SMTExprRef &t = makeExprRef<MathSATExpr>(Exp->getKind(), &Context,
+                                                 Exp->Sort, Value.value());
   getMathSATModelRational(t, val);
   char *raw_num = mpz_get_str(nullptr, 10, mpq_numref(val));
   char *raw_den = mpz_get_str(nullptr, 10, mpq_denref(val));
@@ -1003,9 +1052,11 @@ MathSATSolver::getRationalImpl(const SMTExprRef &Exp) {
 }
 
 SMTResult<std::string> MathSATSolver::getFPInBinImpl(const SMTExprRef &Exp) {
-  const SMTExprRef &t = makeExprRef<MathSATExpr>(
-      Exp->getKind(), &Context, Exp->Sort,
-      msat_get_model_value(Context, toMathSATTerm(Exp)));
+  SMTResult<msat_term> Value = modelValueOf(Context, Exp);
+  if (!Value)
+    return Value.error();
+  const SMTExprRef &t = makeExprRef<MathSATExpr>(Exp->getKind(), &Context,
+                                                 Exp->Sort, Value.value());
   return getGMPVal(t);
 }
 
@@ -1013,9 +1064,11 @@ SMTResult<SMTExprRef>
 MathSATSolver::getArrayElementImpl(const SMTExprRef &Array,
                                    const SMTExprRef &Index) {
   const SMTExprRef &sel = mkArraySelect(Array, Index);
-  return makeExprRef<MathSATExpr>(
-      sel->getKind(), &Context, sel->Sort,
-      msat_get_model_value(Context, toMathSATTerm(sel)));
+  SMTResult<msat_term> Value = modelValueOf(Context, sel);
+  if (!Value)
+    return Value.error();
+  return makeExprRef<MathSATExpr>(sel->getKind(), &Context, sel->Sort,
+                                  Value.value());
 }
 
 SMTResult<ArrayModel>
@@ -1330,6 +1383,9 @@ void MathSATSolver::dumpImpl(std::string &Out) {
     msat_free(tmp);
   }
   msat_free(asserted_formulas);
+  // msat_to_smtlib2 emits each assertion with its own declarations, so the
+  // script is self-contained; it just never asks the solver anything.
+  Out += "(check-sat)\n";
 }
 
 void MathSATSolver::dumpModelImpl(std::string &Out) {

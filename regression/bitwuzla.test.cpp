@@ -1,8 +1,9 @@
-
-#if SOLVER_SMTLIB_ENABLED
-#include "smtlib_pipeline.test.h"
-#endif
+#include "matrix.test.h"
 #include "tests.h"
+
+// One test case per shared fixture group; capability gates and
+// exclusions live in matrix.test.h.
+CAMADA_SHARED_MATRIX(Bitwuzla, camada::createBitwuzlaSolver)
 
 #include <catch2/catch_test_macros.hpp>
 #include <cstring>
@@ -18,18 +19,6 @@ inline camada::SolverConfig withUnsatAssumptions() {
   return Cfg;
 }
 } // namespace
-
-TEST_CASE("Ackermann arrays Bitwuzla test", "[Bitwuzla]") {
-  camada::SolverConfig Cfg;
-  Cfg.Arrays = camada::ArrayEncoding::Ackermann;
-  auto bzla = camada::createBitwuzlaSolver(Cfg);
-  ack_array_tests(bzla);
-}
-
-TEST_CASE("Simple Bitwuzla test", "[Bitwuzla]") {
-  auto bitwuzla = camada::createBitwuzlaSolver();
-  tests(bitwuzla);
-}
 
 // Randomized cross-check of the BV-encoded fp.rem against the host CPU,
 // which computes IEEE-754 remainder exactly. Full-bit-pattern inputs cover
@@ -59,19 +48,30 @@ TEST_CASE("FP remainder randomized host oracle Bitwuzla", "[Bitwuzla]") {
   }
 }
 
-TEST_CASE("Quantifiers Bitwuzla test", "[Bitwuzla]") {
-  auto bitwuzla = camada::createBitwuzlaSolver();
-  quantifier_semantics(bitwuzla);
-}
+// get_value on a term over a quantifier Bitwuzla never registered returns the
+// term itself. getArrayValues used to read that as an empty model with no
+// base, which says every index is unconstrained.
+TEST_CASE("Bitwuzla array model over an unasserted quantifier", "[Bitwuzla]") {
+  auto solver = camada::createBitwuzlaSolver();
+  auto bv8 = solver->mkBVSort(8);
+  auto arr = solver->mkArraySort(bv8, bv8);
+  auto x = solver->mkSymbol("x", bv8);
+  auto y = solver->mkSymbol("y", bv8);
+  auto a = solver->mkSymbol("a", arr);
+  auto c = solver->mkSymbol("c", arr);
+  solver->addConstraint(solver->mkEqual(x, solver->mkBVFromDec(0, bv8)));
+  solver->addConstraint(solver->mkNot(solver->mkEqual(a, c)));
+  REQUIRE(solver->check() == camada::CheckResult::SAT);
 
-TEST_CASE("UF Bitwuzla test", "[Bitwuzla]") {
-  auto bitwuzla = camada::createBitwuzlaSolver();
-  uf_semantics(bitwuzla);
-}
+  auto q = solver->mkForall({y}, solver->mkBVUle(x, y));
+  auto av = solver->getArrayValues(solver->mkIte(q, a, c));
+  REQUIRE(!av);
+  REQUIRE(av.error().Code == camada::SMTErrorCode::InvalidModelValue);
 
-TEST_CASE("Unsupported arithmetic Bitwuzla test", "[Bitwuzla]") {
-  auto bitwuzla = camada::createBitwuzlaSolver();
-  require_abort([&]() { (void)bitwuzla->mkIntSort(); });
+  // An ordinary array still reads normally.
+  auto ok = solver->getArrayValues(a);
+  REQUIRE(ok);
+  REQUIRE(ok.value().Base);
 }
 
 TEST_CASE("Override Bitwuzla Solver", "[Bitwuzla]") {
@@ -90,113 +90,55 @@ TEST_CASE("Override Bitwuzla Solver", "[Bitwuzla]") {
   tests(bitwuzla);
 }
 
-#if SOLVER_SMTLIB_ENABLED
-// ---------------------------------------------------------------------------
-// SMT-LIB pipeline tests against the bitwuzla binary. bitwuzla supports BV,
-// Bool, arrays, FP-native, FP-BV, UF, and BV-quantifiers. It does NOT
-// support Int/Real arithmetic or `declare-datatypes` (tuples), so those
-// fixtures are intentionally absent.
-// ---------------------------------------------------------------------------
+// A subclass reaches the options before the instance exists, and again for
+// every context a reset() builds.
+TEST_CASE("Bitwuzla options hook survives reset", "[Bitwuzla]") {
+  class optionsSolver : public camada::BitwuzlaSolver {
+  public:
+    explicit optionsSolver(bool Set) : Set(Set) {
+      reset(); // the base constructor cannot reach the hook
+    }
 
-#define CAMADA_BITWUZLA_SMTLIB_PIPELINE_TEST(NameStr, RunFn)                   \
-  TEST_CASE("SMTLIB pipeline: " NameStr " [bitwuzla]",                         \
-            "[Bitwuzla][SMTLIB][pipeline]") {                                  \
-    CAMADA_SMTLIB_REQUIRE_BINARY(camada_smtlib_pipeline::bitwuzlaCommand(),    \
-                                 "bitwuzla");                                  \
-    camada_smtlib_pipeline::RunFn(Cmd);                                        \
-  }
+    unsigned Calls = 0;
+    uint64_t preprocess() const {
+      return bitwuzla_get_option(options(), BITWUZLA_OPT_PREPROCESS);
+    }
 
-CAMADA_BITWUZLA_SMTLIB_PIPELINE_TEST("public factory works",
-                                     runSMTLIBPublicFactory)
-CAMADA_BITWUZLA_SMTLIB_PIPELINE_TEST("dual emitter logs to file too",
-                                     runSMTLIBDualEmitter)
+  protected:
+    void configureOptions(BitwuzlaOptions *Opts) override {
+      ++Calls;
+      if (Set)
+        bitwuzla_set_option(Opts, BITWUZLA_OPT_PREPROCESS, 0);
+    }
 
-#undef CAMADA_BITWUZLA_SMTLIB_PIPELINE_TEST
+  private:
+    bool Set;
+  };
 
-// `MakeFn` is the camada_smtlib_pipeline factory used to construct the
-// SMTLIBSolver — pass `makeSMTLIBSolver` for the default native-tuple
-// configuration, or `makeSMTLIBSolverCamadaTuples` to lower tuples into
-// per-field BV/Bool symbols on the wire (required against children that
-// reject `(declare-datatypes ...)`).
-#define CAMADA_BITWUZLA_SMTLIB_SHARED_TEST(NameStr, FixtureCall, MakeFn)       \
-  TEST_CASE("SMTLIB pipeline: " NameStr " [bitwuzla]",                         \
-            "[Bitwuzla][SMTLIB][pipeline]") {                                  \
-    CAMADA_SMTLIB_REQUIRE_BINARY(camada_smtlib_pipeline::bitwuzlaCommand(),    \
-                                 "bitwuzla");                                  \
-    camada::SMTSolverRef solver = camada_smtlib_pipeline::MakeFn(Cmd);         \
-    FixtureCall;                                                               \
-  }
+  optionsSolver solver(true);
+  REQUIRE(solver.Calls == 1);
+  REQUIRE(solver.preprocess() == 0);
 
-CAMADA_BITWUZLA_SMTLIB_SHARED_TEST("equal_ten", equal_ten(solver),
-                                   makeSMTLIBSolver)
-CAMADA_BITWUZLA_SMTLIB_SHARED_TEST("implies_semantics",
-                                   implies_semantics(solver), makeSMTLIBSolver)
-CAMADA_BITWUZLA_SMTLIB_SHARED_TEST("implies_true_implies_false",
-                                   implies_true_implies_false(solver),
-                                   makeSMTLIBSolver)
-CAMADA_BITWUZLA_SMTLIB_SHARED_TEST("check_sat_assuming_semantics",
-                                   check_sat_assuming_semantics(solver),
-                                   makeSMTLIBSolver)
-CAMADA_BITWUZLA_SMTLIB_SHARED_TEST("bv_lshr_semantics",
-                                   bv_lshr_semantics(solver), makeSMTLIBSolver)
-CAMADA_BITWUZLA_SMTLIB_SHARED_TEST("incremental_push_pop",
-                                   incremental_push_pop(solver),
-                                   makeSMTLIBSolver)
-CAMADA_BITWUZLA_SMTLIB_SHARED_TEST("symbol_cache_survives_push_pop",
-                                   symbol_cache_survives_push_pop(solver),
-                                   makeSMTLIBSolver)
-CAMADA_BITWUZLA_SMTLIB_SHARED_TEST("array", array(solver), makeSMTLIBSolver)
-CAMADA_BITWUZLA_SMTLIB_SHARED_TEST("array_model_values",
-                                   array_model_values(solver), makeSMTLIBSolver)
-CAMADA_BITWUZLA_SMTLIB_SHARED_TEST("array_const_store_semantics",
-                                   array_const_store_semantics(solver),
-                                   makeSMTLIBSolver)
-CAMADA_BITWUZLA_SMTLIB_SHARED_TEST("bool_array_const_store_semantics",
-                                   bool_array_const_store_semantics(solver),
-                                   makeSMTLIBSolver)
-CAMADA_BITWUZLA_SMTLIB_SHARED_TEST("uf_semantics", uf_semantics(solver),
-                                   makeSMTLIBSolver)
-CAMADA_BITWUZLA_SMTLIB_SHARED_TEST("quantifier_semantics",
-                                   quantifier_semantics(solver),
-                                   makeSMTLIBSolver)
-CAMADA_BITWUZLA_SMTLIB_SHARED_TEST("fp_equal NativeFP",
-                                   fp_equal(solver, camada::FPEncoding::Native),
-                                   makeSMTLIBSolver)
-CAMADA_BITWUZLA_SMTLIB_SHARED_TEST("fp_equal BVFP",
-                                   fp_equal(solver, camada::FPEncoding::BV),
-                                   makeSMTLIBSolver)
-// bitwuzla rejects (declare-datatypes ...), so tuples here must use the
-// Camada lowering (per-field BV/Bool symbols).
-CAMADA_BITWUZLA_SMTLIB_SHARED_TEST("tuple_semantics [Camada]",
-                                   tuple_semantics(solver),
-                                   makeSMTLIBSolverCamadaTuples)
-CAMADA_BITWUZLA_SMTLIB_SHARED_TEST("tuple_with_array_field [Camada]",
-                                   tuple_with_array_field(solver),
-                                   makeSMTLIBSolverCamadaTuples)
-CAMADA_BITWUZLA_SMTLIB_SHARED_TEST("empty_tuple_semantics [Camada]",
-                                   empty_tuple_semantics(solver),
-                                   makeSMTLIBSolverCamadaTuples)
+  solver.reset();
+  REQUIRE(solver.Calls == 2);
+  REQUIRE(solver.preprocess() == 0);
 
-CAMADA_BITWUZLA_SMTLIB_SHARED_TEST("fxp_rounding_semantics",
-                                   fxp_rounding_semantics(solver),
-                                   makeSMTLIBSolver)
-CAMADA_BITWUZLA_SMTLIB_SHARED_TEST("fxp_model_and_constructs",
-                                   fxp_model_and_constructs(solver),
-                                   makeSMTLIBSolver)
-
-#undef CAMADA_BITWUZLA_SMTLIB_SHARED_TEST
-#endif // SOLVER_SMTLIB_ENABLED
+  // Without the override the context keeps Bitwuzla's own setting.
+  optionsSolver untouched(false);
+  REQUIRE(untouched.preprocess() == 1);
+}
 
 TEST_CASE("Bitwuzla feature capabilities", "[Bitwuzla]") {
   auto solver = camada::createBitwuzlaSolver();
   using camada::SolverFeature;
+  REQUIRE(solver->getSolverKind() == camada::SolverKind::Bitwuzla);
   REQUIRE_FALSE(solver->supports(SolverFeature::IntRealArithmetic));
   REQUIRE(solver->supports(SolverFeature::Quantifiers));
   REQUIRE(solver->supports(SolverFeature::UninterpretedFunctions));
   REQUIRE(solver->supports(SolverFeature::NativeFloatingPoint));
   REQUIRE(solver->supports(SolverFeature::NativeRoundToAway));
   REQUIRE_FALSE(solver->supports(SolverFeature::NativeTuples));
-  REQUIRE_FALSE(solver->supports(SolverFeature::NativeConstantArrays));
+  REQUIRE(solver->supports(SolverFeature::NativeConstantArrays));
   // The capability is present either way; core extraction is opt-in at
   // construction because producing unsat assumptions slows every check,
   // so a default context reports the capability but leaves it disabled.
@@ -204,6 +146,7 @@ TEST_CASE("Bitwuzla feature capabilities", "[Bitwuzla]") {
   REQUIRE_FALSE(solver->produceUnsatAssumptions());
   REQUIRE(solver->supports(SolverFeature::Timeouts));
   REQUIRE(solver->supports(SolverFeature::ArrayModels));
+  REQUIRE(solver->supports(SolverFeature::Renew));
 
   auto withCores = camada::createBitwuzlaSolver(withUnsatAssumptions());
   REQUIRE(withCores->supports(SolverFeature::UnsatAssumptions));
@@ -229,35 +172,31 @@ TEST_CASE("Unsat-assumption opt-in Bitwuzla test", "[Bitwuzla]") {
   REQUIRE(!core.value().empty());
 }
 
-// Registered per backend rather than in tests(): the depth-5 shape
-// flattens to nested-array leaves, which STP's array theory lacks.
-TEST_CASE("Deep tuple/array nesting Bitwuzla test", "[Bitwuzla]") {
+// Bitwuzla's model is partial: get_value on a term over a quantifier it never
+// registered returns the term itself, and the value getters aborted on it.
+TEST_CASE("Bitwuzla model values over an unasserted quantifier", "[Bitwuzla]") {
   auto solver = camada::createBitwuzlaSolver();
-  tuple_array_deep_nesting(solver);
-}
+  auto bv8 = solver->mkBVSort(8);
+  auto x = solver->mkSymbol("x", bv8);
+  auto y = solver->mkSymbol("y", bv8);
+  solver->addConstraint(solver->mkEqual(x, solver->mkBVFromDec(0, bv8)));
+  REQUIRE(solver->check() == camada::CheckResult::SAT);
 
-// Registered per backend: nested constant arrays now lower lazily too,
-// so the per-leaf constant arrays of a tuple-array initializer can nest.
-TEST_CASE("Nested constant tuple arrays Bitwuzla test", "[Bitwuzla]") {
-  auto solver = camada::createBitwuzlaSolver();
-  tuple_array_const_nested(solver);
-}
+  auto q = solver->mkForall({y}, solver->mkBVUle(x, y));
+  auto b = solver->getBool(q);
+  REQUIRE(!b);
+  REQUIRE(b.error().Code == camada::SMTErrorCode::InvalidModelValue);
 
-// Registered per backend, not in tests(): array_of(array_of(v)) needs a
-// nested array sort, which STP's BV-only array theory lacks.
-TEST_CASE("Nested constant arrays Bitwuzla test", "[Bitwuzla]") {
-  auto solver = camada::createBitwuzlaSolver();
-  nested_const_array_semantics(solver);
-  solver->reset();
-  nested_const_array_semantics(solver, camada::ConstArrayLowering::Lazy);
-  solver->reset();
-  nested_const_array_survives_pop(solver);
-  solver->reset();
-  nested_const_array_survives_pop(solver, camada::ConstArrayLowering::Lazy);
-}
+  auto bv = solver->getBVInBin(solver->mkIte(q, x, y));
+  REQUIRE(!bv);
+  REQUIRE(bv.error().Code == camada::SMTErrorCode::InvalidModelValue);
 
-TEST_CASE("Foreign handle rejection Bitwuzla test", "[Bitwuzla]") {
-  auto a = camada::createBitwuzlaSolver();
-  auto b = camada::createBitwuzlaSolver();
-  foreign_handle_rejected(a, b);
+  auto fp = solver->getFPInBin(
+      solver->mkIte(q, solver->mkFP32(1.0f, camada::FPEncoding::Native),
+                    solver->mkFP32(2.0f, camada::FPEncoding::Native)));
+  REQUIRE(!fp);
+  REQUIRE(fp.error().Code == camada::SMTErrorCode::InvalidModelValue);
+
+  // An ordinary term still reads normally.
+  REQUIRE(solver->getBVUnsigned(x).value() == 0);
 }

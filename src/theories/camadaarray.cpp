@@ -35,6 +35,7 @@
 
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -59,15 +60,9 @@ public:
 
   void dump(std::string &Out) const override {
     Out = "(CamadaAckArray";
-    std::string SubOut;
-    getIndexSort()->dump(SubOut);
-    if (!SubOut.empty() && SubOut.back() == '\n')
-      SubOut.pop_back();
-    Out += " " + SubOut;
-    getElementSort()->dump(SubOut);
-    if (!SubOut.empty() && SubOut.back() == '\n')
-      SubOut.pop_back();
-    Out += " " + SubOut + ")\n";
+    appendDumped(Out, *getIndexSort());
+    appendDumped(Out, *getElementSort());
+    Out += ")\n";
   }
 
 private:
@@ -236,30 +231,43 @@ SMTExprRef SMTSolverImpl::mkAckArrayConst(const SMTSortRef &IndexSort,
 
 SMTExprRef SMTSolverImpl::mkAckArraySelect(const SMTExprRef &Array,
                                            const SMTExprRef &Index) {
-  const CamadaAckArrayExpr *AE = requireAckArrayExpr(Array);
+  requireAckArrayExpr(Array);
   auto BitsIt = AckBVConstBits.find(&*Index);
   const bool IndexIsConst = BitsIt != AckBVConstBits.end();
 
-  switch (AE->getKind()) {
-  case SMTExprKind::ArrayStore:
-  case SMTExprKind::Ite: {
-    // Chain nodes are shared by construction, so memoize the lowered
-    // select per (node, index): repeated selects reuse one term instead
-    // of rebuilding the ite cascade. Constant indexes key by value,
-    // mirroring the read canonicalization at symbol roots below.
-    {
-      AckSelectMemoState &Memo = AckSelectMemo[&*Array];
-      if (IndexIsConst) {
-        if (auto It = Memo.ByConstBits.find(BitsIt->second);
-            It != Memo.ByConstBits.end())
-          return It->second;
-      } else if (auto It = Memo.ByIndex.find(&*Index);
-                 It != Memo.ByIndex.end()) {
-        return It->second;
-      }
+  // Chain nodes are shared by construction, so memoize the lowered select
+  // per (node, index): repeated selects reuse one term instead of
+  // rebuilding the ite cascade. Constant indexes key by value, mirroring
+  // the read canonicalization at symbol roots. Leaves are cheap to
+  // revisit and only memoized for this call.
+  std::unordered_map<const SMTExpr *, SMTExprRef> Leaves;
+  const auto Lowered = [&](const SMTExprRef &Node) -> SMTExprRef {
+    if (auto It = Leaves.find(&*Node); It != Leaves.end())
+      return It->second;
+    auto MemoIt = AckSelectMemo.find(&*Node);
+    if (MemoIt == AckSelectMemo.end())
+      return SMTExprRef();
+    if (IndexIsConst) {
+      auto It = MemoIt->second.ByConstBits.find(BitsIt->second);
+      return It != MemoIt->second.ByConstBits.end() ? It->second : SMTExprRef();
     }
+    auto It = MemoIt->second.ByIndex.find(&*Index);
+    return It != MemoIt->second.ByIndex.end() ? It->second : SMTExprRef();
+  };
+
+  // A worklist rather than recursion: store chains in ESBMC memory models
+  // run thousands of levels deep, past one stack frame per level (#311).
+  std::vector<SMTExprRef> Stack{Array};
+  while (!Stack.empty()) {
+    const SMTExprRef Node = Stack.back();
+    if (Lowered(Node)) {
+      Stack.pop_back();
+      continue;
+    }
+    const auto *AE = static_cast<const CamadaAckArrayExpr *>(&*Node);
     SMTExprRef Result;
-    if (AE->getKind() == SMTExprKind::ArrayStore) {
+    switch (AE->getKind()) {
+    case SMTExprKind::ArrayStore: {
       // Host-side fold before emitting anything: a select whose index is
       // syntactically the stored index (same object, or equal BV-constant
       // bits) hits the store; two distinct BV constants provably miss and
@@ -267,34 +275,56 @@ SMTExprRef SMTSolverImpl::mkAckArraySelect(const SMTExprRef &Array,
       auto StoreBitsIt = AckBVConstBits.find(&*AE->Index);
       const bool StoreIsConst = StoreBitsIt != AckBVConstBits.end();
       if (&*Index == &*AE->Index || (IndexIsConst && StoreIsConst &&
-                                     BitsIt->second == StoreBitsIt->second))
+                                     BitsIt->second == StoreBitsIt->second)) {
         Result = AE->Element;
-      else if (IndexIsConst && StoreIsConst)
-        Result = mkAckArraySelect(AE->Base, Index);
-      else
-        Result = mkIte(mkEqual(Index, AE->Index), AE->Element,
-                       mkAckArraySelect(AE->Base, Index));
-    } else {
-      Result = mkIte(AE->Cond, mkAckArraySelect(AE->TrueArr, Index),
-                     mkAckArraySelect(AE->FalseArr, Index));
+        break;
+      }
+      SMTExprRef Base = Lowered(AE->Base);
+      if (!Base) {
+        Stack.push_back(AE->Base);
+        continue;
+      }
+      Result = IndexIsConst && StoreIsConst
+                   ? Base
+                   : mkIte(mkEqual(Index, AE->Index), AE->Element, Base);
+      break;
     }
-    // Fresh lookup: the recursion above inserts into AckSelectMemo, which
-    // can rehash and invalidate any reference held across it.
-    AckSelectMemoState &Memo = AckSelectMemo[&*Array];
+    case SMTExprKind::Ite: {
+      SMTExprRef T = Lowered(AE->TrueArr), F = Lowered(AE->FalseArr);
+      if (!T)
+        Stack.push_back(AE->TrueArr);
+      if (!F)
+        Stack.push_back(AE->FalseArr);
+      if (!T || !F)
+        continue;
+      Result = mkIte(AE->Cond, T, F);
+      break;
+    }
+    case SMTExprKind::ArrayConst:
+      Leaves.emplace(&*Node, AE->Init);
+      Stack.pop_back();
+      continue;
+    case SMTExprKind::Symbol:
+      Leaves.emplace(&*Node, mkAckRootRead(Node, Index));
+      Stack.pop_back();
+      continue;
+    default:
+      fatalError("Invalid CamadaAckArrayExpr SMTExprKind");
+    }
+    AckSelectMemoState &Memo = AckSelectMemo[&*Node];
     if (IndexIsConst)
       Memo.ByConstBits.emplace(BitsIt->second, Result);
     else
       Memo.ByIndex.emplace(&*Index, Result);
-    return Result;
+    Stack.pop_back();
   }
-  case SMTExprKind::ArrayConst:
-    return AE->Init;
-  case SMTExprKind::Symbol:
-    break;
-  default:
-    fatalError("Invalid CamadaAckArrayExpr SMTExprKind");
-  }
+  return Lowered(Array);
+}
 
+SMTExprRef SMTSolverImpl::mkAckRootRead(const SMTExprRef &Array,
+                                        const SMTExprRef &Index) {
+  auto BitsIt = AckBVConstBits.find(&*Index);
+  const bool IndexIsConst = BitsIt != AckBVConstBits.end();
   // Symbol root: mint (or reuse) the Ackermann read for this index.
   // BV-constant indexes are canonicalized by value so equal constants
   // share one read; every other index term keys by object identity —
@@ -314,9 +344,9 @@ SMTExprRef SMTSolverImpl::mkAckArraySelect(const SMTExprRef &Array,
   SMTExprRef Read =
       mkSymbolUnchecked("__CAMADA_ackread" + std::to_string(AckArrayCounter++),
                         Array->Sort->getElementSort());
-  // Cache-insert before emitting axioms, and iterate over a copy: the
-  // constraints below go through public wrappers, matching the existing
-  // lazy-machinery discipline against re-entrant construction.
+  // Cache-insert before emitting axioms: the constraints below go through
+  // public wrappers, matching the existing lazy-machinery discipline
+  // against re-entrant construction.
   const std::size_t Pos = Root.Reads.size();
   Root.Reads.push_back(
       AckArrayRead{Index, Read, IndexIsConst,
@@ -326,15 +356,21 @@ SMTExprRef SMTSolverImpl::mkAckArraySelect(const SMTExprRef &Array,
   else
     Root.ReadsByIndex.emplace(&*Index, Pos);
 
-  const std::vector<AckArrayRead> Prior(Root.Reads.begin(),
-                                        Root.Reads.end() - 1);
-  for (const AckArrayRead &P : Prior) {
+  // Index by position and copy the handles out: re-entrant construction
+  // may grow Root.Reads (Root itself stays put: AckArrayRoots is an
+  // unordered_map). Copying the whole vector made n reads cost O(n^2).
+  for (std::size_t I = 0; I < Pos; ++I) {
     // Two distinct BV-constant indexes cannot alias (equal values share
     // one read by construction), so their congruence axiom is skipped.
-    if (IndexIsConst && P.IndexIsConst)
+    if (IndexIsConst && Root.Reads[I].IndexIsConst)
       continue;
+    const SMTExprRef PIndex = Root.Reads[I].Index;
+    const SMTExprRef PValue = Root.Reads[I].Value;
     SMTExprRef Constraint =
-        mkImplies(mkEqual(Index, P.Index), mkEqual(Read, P.Value));
+        mkImplies(mkEqual(Index, PIndex), mkEqual(Read, PValue));
+    // Not model-preserving: Read is a fresh variable minted for this
+    // select, so the backend's current model has no value for it and
+    // asserting the axiom genuinely discards that model.
     addConstraint(Constraint);
     // Congruence is a scope-independent fact; journal it so pop()
     // re-asserts it at the outer level (see LazyConstraintLevels).
@@ -348,131 +384,123 @@ SMTExprRef SMTSolverImpl::mkAckArraySelect(const SMTExprRef &Array,
 // Everything below runs after a SAT check and must not mint reads, emit
 // axioms, or count as formula observations — the model would be
 // invalidated. Resolution canonicalizes indexes by model value
-// (lazyIndexModelBits), walks store/ite chains under the model, and at
-// symbol roots consults the reads of the whole equality class: roots
-// connected by an ArrayEqualLink whose EqVar is true in the model must
-// answer consistently.
+// (lazyIndexModelBits) and searches the nodes equal to the queried array
+// at that index: an ite and its taken branch, a store and its base when
+// the store misses the index, the two sides of an ArrayEqualLink whose
+// EqVar is true in the model.
 
 struct AckClassWalk {
-  // Terminal symbol roots reached by any chain in the class.
-  std::vector<const SMTExpr *> Roots;
-  // First constant-root initializer reached, if any.
-  SMTExprRef ConstInit;
-  // Value found at the queried index by a store step, if any.
-  SMTExprRef StoreHit;
-  // Store entries seen along the walked chains, outermost first per
-  // chain, deduped by index model value (for getArrayValues).
-  std::vector<std::pair<SMTExprRef, SMTExprRef>> StoreEntries;
-  std::set<std::string> SeenStoreBits;
+  // Edges between nodes equal at the query index under the model.
+  std::unordered_map<const SMTExpr *, std::vector<const SMTExpr *>> Edges;
+  // Values pinned at the query index: a store hitting it, a constant
+  // array's initializer, a root's read at it.
+  std::unordered_map<const SMTExpr *, SMTExprRef> Pinned;
+  std::set<const SMTExpr *> Walked;
+  // Nodes equal to the queried array at the query index, BFS order.
+  std::vector<const SMTExpr *> Component;
+  // First value pinned in Component, if any.
+  SMTExprRef Value;
   bool Failed = false;
+
+  void link(const SMTExpr *A, const SMTExpr *B) {
+    Edges[A].push_back(B);
+    Edges[B].push_back(A);
+  }
 };
 
-// Walk one chain to its terminal under the current model, recording store
-// entries. QueryBits is empty for getArrayValues-style walks (collect
-// everything) and non-empty for point queries (stop at a store hit).
-void SMTSolverImpl::ackWalkChain(const SMTExpr *Node,
+// Record Node's chain under the model into Walk. Returns false when the
+// chain cannot be evaluated.
+bool SMTSolverImpl::ackWalkChain(const SMTExpr *Node,
                                  const std::string &QueryBits,
                                  AckClassWalk &Walk) {
-  while (true) {
+  while (Walk.Walked.insert(Node).second) {
     const auto *AE = dynamic_cast<const CamadaAckArrayExpr *>(Node);
-    if (AE == nullptr) {
-      Walk.Failed = true;
-      return;
-    }
+    if (AE == nullptr)
+      return false;
+    const SMTExpr *Next = nullptr;
     switch (AE->getKind()) {
-    case SMTExprKind::ArrayStore: {
-      const std::string StepBits = lazyIndexModelBits(AE->Index);
-      if (StepBits.empty()) {
-        Walk.Failed = true;
-        return;
+    case SMTExprKind::ArrayStore:
+      Next = &*AE->Base;
+      if (!QueryBits.empty()) {
+        const std::string StepBits = lazyIndexModelBits(AE->Index);
+        if (StepBits.empty())
+          return false;
+        // A store hitting the index says nothing about its base there.
+        if (StepBits == QueryBits) {
+          Walk.Pinned.emplace(Node, AE->Element);
+          break;
+        }
       }
-      if (!QueryBits.empty() && StepBits == QueryBits && !Walk.StoreHit) {
-        Walk.StoreHit = AE->Element;
-        return;
-      }
-      if (Walk.SeenStoreBits.insert(StepBits).second)
-        Walk.StoreEntries.emplace_back(AE->Index, AE->Element);
-      Node = &*AE->Base;
-      continue;
-    }
+      Walk.link(Node, Next);
+      break;
     case SMTExprKind::Ite: {
       SMTResult<bool> Cond = getBool(AE->Cond);
-      if (!Cond) {
-        Walk.Failed = true;
-        return;
-      }
-      Node = Cond.value() ? &*AE->TrueArr : &*AE->FalseArr;
-      continue;
+      if (!Cond)
+        return false;
+      Next = Cond.value() ? &*AE->TrueArr : &*AE->FalseArr;
+      Walk.link(Node, Next);
+      break;
     }
     case SMTExprKind::ArrayConst:
-      if (!Walk.ConstInit)
-        Walk.ConstInit = AE->Init;
-      return;
+      Walk.Pinned.emplace(Node, AE->Init);
+      return true;
     case SMTExprKind::Symbol:
-      Walk.Roots.push_back(Node);
-      return;
+      if (auto RootIt = AckArrayRoots.find(Node);
+          !QueryBits.empty() && RootIt != AckArrayRoots.end())
+        for (const AckArrayRead &R : RootIt->second.Reads)
+          if ((R.IndexIsConst ? R.ConstBits : lazyIndexModelBits(R.Index)) ==
+              QueryBits) {
+            Walk.Pinned.emplace(Node, R.Value);
+            break;
+          }
+      return true;
     default:
-      Walk.Failed = true;
-      return;
+      return false;
     }
+    Node = Next;
   }
+  return true;
 }
 
-// Expand Walk to the full equality class of the array it started from:
-// every ArrayEqualLink of the same sort whose EqVar is true in the model
-// and whose sides reach a root already in the class pulls both sides'
-// chains in. Iterates to a fixpoint.
-void SMTSolverImpl::ackExpandEqualityClass(const SMTSortRef &ArraySort,
-                                           const std::string &QueryBits,
-                                           AckClassWalk &Walk) {
-  std::set<const SMTExpr *> InClass(Walk.Roots.begin(), Walk.Roots.end());
-  std::set<std::size_t> UsedLinks;
-  bool Changed = true;
-  while (Changed && !Walk.Failed && !Walk.StoreHit) {
-    Changed = false;
-    for (std::size_t LinkId = 0; LinkId < ArrayEqualLinks.size(); ++LinkId) {
-      if (UsedLinks.count(LinkId) != 0)
-        continue;
-      const ArrayEqualLink &Link = ArrayEqualLinks[LinkId];
-      if (Link.LHS->Sort != ArraySort)
-        continue;
-      // Roots of each side under the model, computed with a throwaway
-      // walk so a side's store entries only join the class walk when the
-      // link is actually taken.
-      AckClassWalk L, R;
-      ackWalkChain(&*Link.LHS, std::string(), L);
-      ackWalkChain(&*Link.RHS, std::string(), R);
-      if (L.Failed || R.Failed)
-        continue;
-      const auto Touches = [&InClass](const AckClassWalk &Side) {
-        for (const SMTExpr *Root : Side.Roots)
-          if (InClass.count(Root) != 0)
-            return true;
-        return false;
-      };
-      if (!Touches(L) && !Touches(R))
-        continue;
-      SMTResult<bool> EqVal = getBool(Link.EqVar);
-      if (!EqVal || !EqVal.value()) {
-        UsedLinks.insert(LinkId);
-        continue;
-      }
-      UsedLinks.insert(LinkId);
-      Changed = true;
-      for (const SMTExprRef &Side : {Link.LHS, Link.RHS}) {
-        ackWalkChain(&*Side, QueryBits, Walk);
-        if (Walk.Failed || Walk.StoreHit)
-          return;
-      }
-      for (const SMTExpr *Root : Walk.Roots)
-        InClass.insert(Root);
-    }
+// Collect the nodes equal to Array at the query index under the model:
+// its chain, and the chains of every array equality true in the model.
+// Empty QueryBits stands for an index that no store or read hits.
+void SMTSolverImpl::ackClassValue(const SMTExprRef &Array,
+                                  const std::string &QueryBits,
+                                  AckClassWalk &Walk) {
+  if (!ackWalkChain(&*Array, QueryBits, Walk)) {
+    Walk.Failed = true;
+    return;
+  }
+  // ponytail: walks every link of the sort per query; index the links by
+  // sort if model queries get slow.
+  for (const ArrayEqualLink &Link : ArrayEqualLinks) {
+    if (Link.LHS->Sort != Array->Sort)
+      continue;
+    SMTResult<bool> Eq = getBool(Link.EqVar);
+    if (Eq && Eq.value() && ackWalkChain(&*Link.LHS, QueryBits, Walk) &&
+        ackWalkChain(&*Link.RHS, QueryBits, Walk))
+      Walk.link(&*Link.LHS, &*Link.RHS);
+  }
+  std::set<const SMTExpr *> Seen{&*Array};
+  Walk.Component.push_back(&*Array);
+  for (std::size_t I = 0; I < Walk.Component.size(); ++I) {
+    const SMTExpr *Node = Walk.Component[I];
+    if (auto It = Walk.Pinned.find(Node);
+        !Walk.Value && It != Walk.Pinned.end())
+      Walk.Value = It->second;
+    for (const SMTExpr *Next : Walk.Edges[Node])
+      if (Seen.insert(Next).second)
+        Walk.Component.push_back(Next);
   }
 }
 
 SMTExprRef SMTSolverImpl::ackDefaultElementValue(const SMTSortRef &Sort) {
   if (Sort->isBoolSort())
     return mkBool(false);
+  if (Sort->isRMSort())
+    return mkRM(RM::ROUND_TO_EVEN,
+                Sort->isBVRMSort() ? FPEncoding::BV : FPEncoding::Native);
   // FP first: BVFP sorts answer true to isBVSort() too.
   if (Sort->isFPSort())
     return mkFPFromBin(
@@ -488,84 +516,75 @@ SMTExprRef SMTSolverImpl::ackDefaultElementValue(const SMTSortRef &Sort) {
              "sort under the Ackermann array encoding");
 }
 
-SMTExprRef SMTSolverImpl::resolveAckArrayElement(const SMTExprRef &Array,
-                                                 const SMTExprRef &Index) {
+SMTResult<SMTExprRef>
+SMTSolverImpl::resolveAckArrayElement(const SMTExprRef &Array,
+                                      const SMTExprRef &Index) {
   const std::string QueryBits = lazyIndexModelBits(Index);
+  // getArrayElement screens the index sort through lazyCanEvaluateIndexSort
+  // and its ModelAvailable gate rejects a model-less query, so reaching
+  // this with empty bits means the screen and this check disagree -- a
+  // Camada bug, not a caller mistake.
   fatalErrorIf(QueryBits.empty(),
                "Cannot evaluate the queried index against the model under "
-               "the Ackermann array encoding (bool/BV index sorts only)");
+               "the Ackermann array encoding");
 
   AckClassWalk Walk;
-  ackWalkChain(&*Array, QueryBits, Walk);
-  if (!Walk.StoreHit && !Walk.Failed)
-    ackExpandEqualityClass(Array->Sort, QueryBits, Walk);
-  fatalErrorIf(Walk.Failed,
-               "Could not walk the array derivation chain against the "
-               "model under the Ackermann array encoding");
-  if (Walk.StoreHit)
-    return Walk.StoreHit;
-
-  // Match the queried value against the class's reads.
-  for (const SMTExpr *Root : Walk.Roots) {
-    auto RootIt = AckArrayRoots.find(Root);
-    if (RootIt == AckArrayRoots.end())
-      continue;
-    for (const AckArrayRead &R : RootIt->second.Reads) {
-      const std::string ReadBits =
-          R.IndexIsConst ? R.ConstBits : lazyIndexModelBits(R.Index);
-      if (!ReadBits.empty() && ReadBits == QueryBits)
-        return R.Value;
-    }
-  }
-
-  if (Walk.ConstInit)
-    return Walk.ConstInit;
+  ackClassValue(Array, QueryBits, Walk);
+  if (Walk.Failed)
+    return SMTError{SMTErrorCode::BackendError, backendKind(),
+                    "Could not walk the array derivation chain against the "
+                    "model under the Ackermann array encoding"};
+  if (Walk.Value)
+    return Walk.Value;
 
   // Genuinely unconstrained: hand out a stable default, memoized per
-  // (primary root, index value) for the lifetime of the current model.
-  const SMTExpr *MemoKey = Walk.Roots.empty() ? &*Array : Walk.Roots.front();
-  auto [It, Inserted] = AckModelDefaults.try_emplace(
-      std::make_pair(MemoKey, QueryBits), SMTExprRef{});
-  if (Inserted)
-    It->second = ackDefaultElementValue(Array->Sort->getElementSort());
-  return It->second;
+  // (node, index value) across the class for the lifetime of the model.
+  for (const SMTExpr *Node : Walk.Component)
+    if (auto It = AckModelDefaults.find({Node, QueryBits});
+        It != AckModelDefaults.end())
+      return It->second;
+  SMTExprRef Value = ackDefaultElementValue(Array->Sort->getElementSort());
+  for (const SMTExpr *Node : Walk.Component)
+    AckModelDefaults.emplace(std::make_pair(Node, QueryBits), Value);
+  return Value;
 }
 
 SMTResult<ArrayModel> SMTSolverImpl::ackArrayModel(const SMTExprRef &Array) {
+  const SMTError WalkError{SMTErrorCode::BackendError, backendKind(),
+                           "Could not walk the array derivation chain "
+                           "against the model under the Ackermann array "
+                           "encoding"};
   AckClassWalk Walk;
-  ackWalkChain(&*Array, std::string(), Walk);
-  if (!Walk.Failed)
-    ackExpandEqualityClass(Array->Sort, std::string(), Walk);
+  ackClassValue(Array, std::string(), Walk);
   if (Walk.Failed)
-    return SMTError{SMTErrorCode::BackendError,
-                    CachedBoolExprs[0]->getBackendKind(),
-                    "Could not walk the array derivation chain against the "
-                    "model under the Ackermann array encoding"};
+    return WalkError;
 
   ArrayModel Model;
-  // Store entries first (outermost first per chain, own chain walked
-  // first, deduped by index value in ackWalkChain), then the class's
-  // reads at still-unseen index values.
-  for (auto &Entry : Walk.StoreEntries)
-    Model.Entries.emplace_back(Entry.first, Entry.second);
-  for (const SMTExpr *Root : Walk.Roots) {
-    auto RootIt = AckArrayRoots.find(Root);
-    if (RootIt == AckArrayRoots.end())
-      continue;
-    for (const AckArrayRead &R : RootIt->second.Reads) {
-      const std::string ReadBits =
-          R.IndexIsConst ? R.ConstBits : lazyIndexModelBits(R.Index);
-      if (ReadBits.empty())
-        return SMTError{SMTErrorCode::BackendError,
-                        CachedBoolExprs[0]->getBackendKind(),
-                        "Could not evaluate a read index while walking an "
-                        "Ackermann array model"};
-      if (Walk.SeenStoreBits.insert(ReadBits).second)
-        Model.Entries.emplace_back(R.Index, R.Value);
-    }
+  // Off every store and read index the class reaches, the value is the
+  // constant initializer, if any (null: unconstrained off the entries).
+  Model.Base = Walk.Value;
+  std::set<std::string> Seen;
+  const auto Add = [&](const SMTExprRef &Index) {
+    const std::string Bits = lazyIndexModelBits(Index);
+    if (Bits.empty())
+      return false;
+    if (!Seen.insert(Bits).second)
+      return true;
+    AckClassWalk At;
+    ackClassValue(Array, Bits, At);
+    if (At.Value)
+      Model.Entries.emplace_back(Index, At.Value);
+    return !At.Failed;
+  };
+  for (const SMTExpr *Node : Walk.Component) {
+    const auto *AE = static_cast<const CamadaAckArrayExpr *>(Node);
+    if (AE->getKind() == SMTExprKind::ArrayStore && !Add(AE->Index))
+      return WalkError;
+    if (auto RootIt = AckArrayRoots.find(Node); RootIt != AckArrayRoots.end())
+      for (const AckArrayRead &R : RootIt->second.Reads)
+        if (!Add(R.Index))
+          return WalkError;
   }
-  Model.Base = Walk.ConstInit; // null for symbol roots: unconstrained off
-                               // the listed entries
   return Model;
 }
 

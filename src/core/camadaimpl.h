@@ -25,10 +25,11 @@
 #include <array>
 #include <cassert>
 #include <cstdint>
+#include <functional>
 #include <map>
-#include <set>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -59,6 +60,16 @@ static inline std::string toTwosComplementBin(int64_t Value, unsigned Width) {
   return Bits;
 }
 
+// Appends " " plus Child's dump() without its trailing newline, so the
+// parts of a composite dump share one line.
+template <typename T> void appendDumped(std::string &Out, const T &Child) {
+  std::string ChildOut;
+  Child.dump(ChildOut);
+  if (!ChildOut.empty() && ChildOut.back() == '\n')
+    ChildOut.pop_back();
+  Out += " " + ChildOut;
+}
+
 class SMTSolverImpl : public SMTSolver {
 public:
   /// Initialises the options the common layer itself consumes, so each
@@ -70,7 +81,8 @@ public:
   /// There is deliberately no default constructor: a backend that forgot to
   /// forward its config would silently get ArrayEncoding::Native, so the
   /// compiler is made to ask for it.
-  explicit SMTSolverImpl(const SolverConfig &Config) : Config(Config) {}
+  SMTSolverImpl(const SolverConfig &Config, SMTBackendKind Kind)
+      : Config(Config), Kind(Kind) {}
   /// Backend destructors MUST call invalidateGeneratedObjects() before
   /// releasing backend resources (contexts, term managers, etc.). The arena
   /// destructors run during base-class teardown, after derived members are
@@ -107,9 +119,7 @@ public:
   template <typename SolverSort> SMTSortRef makeSortRef(SolverSort Sort) {
     auto *OwnedSort = SortArena.create<SolverSort>(std::move(Sort));
     assert(OwnedSort->validateSortWidth());
-#ifndef NDEBUG
     OwnedSort->markWidthValidated();
-#endif
     return SMTSortRef(OwnedSort, HandleState, HandleState->Generation);
   }
 
@@ -118,6 +128,70 @@ public:
   /// extensionality, FP-to-BV shadowing) that mint symbols with the
   /// reserved __CAMADA_ prefix.
   SMTExprRef mkSymbolUnchecked(const std::string &Name, const SMTSortRef &Sort);
+
+  /// The sorts lazyIndexModelBits can canonicalize, which the lazy
+  /// constant array and Ackermann model queries compare indexes by. An
+  /// index outside this set is a capability gap to report, not a failure
+  /// to diagnose.
+  static bool lazyCanEvaluateIndexSort(const SMTSortRef &Sort) {
+    return Sort->isBoolSort() || Sort->isBVSort() || Sort->isIntSort() ||
+           Sort->isRealSort();
+  }
+  static SMTError ackUnsupportedIndexSort(SMTBackendKind Backend) {
+    return unsupportedError(
+        Backend, "The Ackermann array encoding can only evaluate bool-, "
+                 "bitvector-, Int- and Real-sorted indexes against a model");
+  }
+  static SMTError lazyUnsupportedIndexSort(SMTBackendKind Backend) {
+    return unsupportedError(
+        Backend, "Lazily lowered constant arrays can only evaluate bool-, "
+                 "bitvector-, Int- and Real-sorted indexes against a model");
+  }
+
+  /// Model value of a bool/BV/Int/Real expression after a SAT check, used to
+  /// compare index terms by model value. Empty string when the sort is
+  /// unsupported or the model query fails. Callers that revisit the same
+  /// index term pays a single backend query: the result is memoized for
+  /// the lifetime of the current model.
+  /// Public because the Camada tuple lowering is a free function.
+  std::string lazyIndexModelBits(const SMTExprRef &Exp);
+
+  /// The backend this solver drives. Public, like unsupportedError, for the
+  /// Camada tuple lowering.
+  SMTBackendKind backendKind() const { return Kind; }
+
+  /// An UnsupportedOperation error from \p Backend saying \p Msg.
+  static SMTError unsupportedError(SMTBackendKind Backend, const char *Msg) {
+    return SMTError{SMTErrorCode::UnsupportedOperation, Backend, Msg};
+  }
+
+private:
+  /// Memo for lazyIndexModelBits, valid for the lifetime of one model and
+  /// cleared with it. Every caller resolves the same index terms repeatedly
+  /// -- the array-model walks do so inside nested loops -- and each miss is
+  /// a live backend query.
+  std::unordered_map<const SMTExpr *, std::string> IndexBitsMemo;
+  std::string lazyIndexModelBitsUncached(const SMTExprRef &Exp);
+  /// Drops the memo and its bucket array. This sits on addConstraint's path
+  /// via invalidateUnsatAssumptions, so it must be free when no model has
+  /// been read: unordered_map::clear() is O(bucket_count), not O(size), and
+  /// keeps the buckets, so a single large array-model read would otherwise
+  /// tax every later addConstraint forever (measured: 55us per call once
+  /// the map has held 100k entries, and it never shrinks).
+  void dropIndexBitsMemo() {
+    if (!IndexBitsMemo.empty())
+      std::unordered_map<const SMTExpr *, std::string>().swap(IndexBitsMemo);
+  }
+
+  /// Drops every cache whose contents are only valid for one model. Called
+  /// from invalidateUnsatAssumptions and again from finishCheck, because
+  /// checkSatAssuming reaches the latter without the former and the
+  /// backends implementing checkSatAssumingImpl natively never push/pop.
+  void dropPerModelCaches() {
+    dropIndexBitsMemo();
+    if (!AckModelDefaults.empty())
+      AckModelDefaults.clear();
+  }
 
 protected:
   void invalidateGeneratedObjects();
@@ -128,16 +202,22 @@ protected:
   ObjectArena SortArena;
   ObjectArena ExprArena;
   std::array<SMTExprRef, 2> CachedBoolExprs;
-  SMTExprRef CachedBVOne1Expr;
-  std::array<SMTExprRef, 5> CachedSmallBVZeroExprs;
   std::array<SMTExprRef, 5> CachedRMBVExprs;
-  std::array<std::vector<SMTExprRef>, 3> CachedSmallBVExprs;
+  // Indexed by width. Fixed size so a slot never moves while a literal is
+  // being built, and an arbitrary width cannot grow it.
+  static constexpr unsigned MaxCachedSmallBVWidth = 256;
+  std::array<std::array<SMTExprRef, MaxCachedSmallBVWidth + 1>, 3>
+      CachedSmallBVExprs;
   SMTSortRef CachedBoolSort;
   SMTSortRef CachedIntSort;
   SMTSortRef CachedRealSort;
   std::array<SMTSortRef, 2> CachedRMSorts;
-  std::unordered_map<SymbolExprCacheKey, SMTExprRef, SymbolExprCacheKeyHash>
+  // Every symbol by name, one entry per sort it was made with. One map, so a
+  // lookup and the "first sort owns the name" check (see mkSymbol) share a
+  // single hash of the name.
+  std::unordered_map<std::string, std::vector<SymbolCacheEntry>>
       SymbolExprCache;
+  unsigned SymbolAliasCounter = 0;
   std::unordered_map<FPSpecialExprCacheKey, SMTExprRef,
                      FPSpecialExprCacheKeyHash>
       FPSpecialExprCache;
@@ -191,14 +271,26 @@ protected:
       LazyConstArrayReach;
   std::unordered_map<const SMTExpr *, LazyArrayStoreStep> LazyArrayStores;
   std::unordered_map<const SMTExpr *, LazyArrayIteStep> LazyArrayItes;
+  /// Follows the store/ite derivation chain of a lazily lowered array under
+  /// the current model. \p Visit(Step, IndexBits) runs for each store; a
+  /// non-null result stops the walk and becomes the answer. Otherwise the
+  /// answer is the initializer of the const-array root reached. Errors when
+  /// an index or ite condition cannot be evaluated or the chain leaves the
+  /// tracked terms.
+  SMTResult<SMTExprRef>
+  walkLazyChain(const SMTExpr *Cur,
+                const std::function<SMTExprRef(const LazyArrayStoreStep &,
+                                               const std::string &)> &Visit);
   // Memo of instantiated (root, index term) pairs. Default axioms and
   // extensionality lemmas are scope-independent facts, so instead of
   // forgetting them when a push scope pops, pop() re-asserts the journaled
   // constraints at the outer level (see LazyConstraintLevels).
-  std::set<std::pair<const SMTExpr *, const SMTExpr *>> LazyTouched;
+  std::unordered_set<std::pair<const SMTExpr *, const SMTExpr *>, PairKeyHash>
+      LazyTouched;
   std::vector<std::vector<SMTExprRef>> LazyConstraintLevels{1};
   uint64_t LazyConstArrayCounter = 0;
-  // Every distinct index term ever selected with, grouped by index sort.
+  // Every distinct index term ever selected or stored at, grouped by index
+  // sort.
   // Lazy default axioms and encoded-equality congruence are instantiated
   // at EVERY observed index of the matching sort — not just indexes seen
   // on the syntactic array operands — because reads can reach an array
@@ -208,8 +300,37 @@ protected:
   // for quantifier-free formulas (only finitely many index terms exist).
   std::unordered_map<const SMTSort *, std::vector<SMTExprRef>>
       ObservedIndexesBySort;
-  std::set<std::pair<const SMTSort *, const SMTExpr *>> ObservedIndexSeen;
+  std::unordered_set<const SMTExpr *> ObservedIndexSeen;
   void observeArrayIndex(const SMTExprRef &Index);
+  // Observed indexes alone are not complete once a constant array is in
+  // play: two arrays can agree at every observed index and still differ at
+  // all the others, where a constant array holds its default but nothing
+  // says so. Each index sort with a lazy or Ackermann constant array gets
+  // one outside index, kept distinct from every observed index, so
+  // defaults and congruence also fire at a stand-in for all the others.
+  std::unordered_map<const SMTSort *, SMTExprRef> OutsideIndexBySort;
+  // Index sorts with an Ackermann constant array.
+  std::unordered_set<const SMTSort *> AckConstIndexSorts;
+  void ensureOutsideIndex(const SMTSortRef &IndexSort);
+  void separateFromOutside(const SMTExprRef &Outside, const SMTExprRef &Index,
+                           std::size_t K);
+  /// True when Index's model value is that of an index the formula
+  /// observes, other than the outside one.
+  bool isObservedValue(const SMTExprRef &Index);
+  // A native array disequality may pick its difference at an unobserved
+  // index, where a lazy root is unconstrained, so every array equality at
+  // an index sort with a lazy root gets an extensionality witness. Those
+  // built before the sort's first lazy root wait here; each distinct
+  // equality is handled once.
+  struct NativeArrayEqual {
+    SMTExprRef LHS;
+    SMTExprRef RHS;
+    SMTExprRef Eq;
+  };
+  std::unordered_map<const SMTSort *, std::vector<NativeArrayEqual>>
+      UnwitnessedArrayEquals;
+  std::unordered_set<const SMTExpr *> SeenArrayEquals;
+  void witnessArrayEqual(const NativeArrayEqual &E);
   // True while a model query (getArrayElement) is evaluating: selects
   // built for evaluation must not instantiate default axioms or count as
   // formula observations — asserting after check() invalidates the
@@ -219,6 +340,15 @@ protected:
   /// True when the backend can express `((as const ...) v)` natively.
   /// Backends without it get constant arrays through mkLazyConstArray().
   virtual bool nativeConstArraySupport() const { return true; }
+
+  /// True when the backend's native constant array can be built over this
+  /// initializer. Most take any term; CVC5's takes only a value, so a symbol
+  /// or a computed initializer needs the lazy lowering there. Consulted only
+  /// when nativeConstArraySupport() is true.
+  virtual bool nativeConstArrayAccepts(const SMTExprRef &InitValue) const {
+    (void)InitValue;
+    return true;
+  }
 
   /// True when the backend decides array equality natively (extensional
   /// array theory). STP cannot: its only array predicate is select, so
@@ -232,7 +362,9 @@ protected:
   //     fresh witness index W (a difference must be exhibitable), and
   //   * the positive direction: EqVar => select(L,i) = select(R,i) at
   //     every index i either array is observed at — replayed for past
-  //     selects and hooked into mkArraySelect for future ones.
+  //     indexes and hooked into mkArraySelect/mkArrayStore for future
+  //     ones. Store indexes count: a store constrains its array there,
+  //     so congruence must fire there too.
   // Sound and complete for quantifier-free formulas: only finitely many
   // index terms are ever observed.
   struct ArrayEqualLink {
@@ -243,7 +375,8 @@ protected:
   std::vector<ArrayEqualLink> ArrayEqualLinks;
   std::unordered_map<const SMTSort *, std::vector<std::size_t>>
       ArrayEqualLinksByIndexSort;
-  std::set<std::pair<std::size_t, const SMTExpr *>> ArrayEqualCongruenceDone;
+  std::unordered_set<std::pair<std::size_t, const SMTExpr *>, PairKeyHash>
+      ArrayEqualCongruenceDone;
   uint64_t ArrayEqualCounter = 0;
 
   SMTExprRef mkEncodedArrayEqual(const SMTExprRef &LHS, const SMTExprRef &RHS);
@@ -303,21 +436,23 @@ protected:
                             const SMTSortRef &ElemSort);
   SMTExprRef mkAckArraySymbol(const std::string &Name, const SMTSortRef &Sort);
   SMTExprRef mkAckArraySelect(const SMTExprRef &Array, const SMTExprRef &Index);
+  SMTExprRef mkAckRootRead(const SMTExprRef &Array, const SMTExprRef &Index);
   SMTExprRef mkAckArrayStore(const SMTExprRef &Array, const SMTExprRef &Index,
                              const SMTExprRef &Element);
   SMTExprRef mkAckArrayIte(const SMTExprRef &Cond, const SMTExprRef &T,
                            const SMTExprRef &F);
   SMTExprRef mkAckArrayConst(const SMTSortRef &IndexSort,
                              const SMTExprRef &InitValue);
-  void ackWalkChain(const SMTExpr *Node, const std::string &QueryBits,
+  bool ackWalkChain(const SMTExpr *Node, const std::string &QueryBits,
                     AckClassWalk &Walk);
-  void ackExpandEqualityClass(const SMTSortRef &ArraySort,
-                              const std::string &QueryBits, AckClassWalk &Walk);
+  void ackClassValue(const SMTExprRef &Array, const std::string &QueryBits,
+                     AckClassWalk &Walk);
   SMTExprRef ackDefaultElementValue(const SMTSortRef &Sort);
-  SMTExprRef resolveAckArrayElement(const SMTExprRef &Array,
-                                    const SMTExprRef &Index);
+  SMTResult<SMTExprRef> resolveAckArrayElement(const SMTExprRef &Array,
+                                               const SMTExprRef &Index);
   SMTResult<ArrayModel> ackArrayModel(const SMTExprRef &Array);
   void noteAckBVConstBits(const SMTExprRef &Exp, const std::string &Bits);
+  void noteAckBVConstBits(const SMTExprRef &Exp, int64_t Value);
 
   // --- IEEE bit-pattern shadow for mkIEEEFPToBV ---
   // fp.to_ieee_bv is underspecified at NaN: the FP sort has one NaN value
@@ -333,9 +468,9 @@ protected:
   //
   // Provenance entries (terms camada itself built from bits) are
   // scope-independent identity facts. Entries derived from asserted
-  // equalities die with their push scope: the tying constraint is
-  // retracted by pop(), and keeping the bits without it could conjure
-  // contradictions out of thin air.
+  // equalities commit only at scope 0 (see commitShadowLink): inside a
+  // scope the tying constraint would be retracted by pop(), and keeping
+  // the bits without it could conjure contradictions out of thin air.
   std::unordered_map<const SMTExpr *, SMTExprRef> IEEEBVShadow;
   // mkEqual results pairing a native-FP term with a shadowed counterpart;
   // the shadow commits only if the equality is actually asserted
@@ -345,9 +480,9 @@ protected:
     SMTExprRef Bits;
   };
   std::unordered_map<const SMTExpr *, PendingShadowLink> PendingShadowLinks;
-  // Scope journal for assert-derived entries: pop() erases them — the
-  // opposite of LazyConstraintLevels' re-assert, deliberately.
-  std::vector<std::vector<const SMTExpr *>> ShadowScopeLevels{1};
+  // The asserted equalities behind committed shadows. renew() asserts them
+  // on the new instance, since the terms already rewritten rely on them.
+  std::vector<SMTExprRef> ShadowLinkFacts;
   void commitShadowLink(const SMTExprRef &Constraint);
 
   // --- IEEE bits function for backends without a native fp->bv ---
@@ -393,7 +528,13 @@ protected:
 
   /// Set by the backend's checkImpl when it answers UNKNOWN; cleared by
   /// any check that decides, so a stale reason cannot be read back.
-  UnknownReason LastUnknownReason = UnknownReason::NotApplicable;
+  /// Why the last check answered UNKNOWN, and what the backend said about it.
+  /// One value, so nothing that saves or clears it can leave the two apart.
+  struct UnknownInfo {
+    UnknownReason Reason = UnknownReason::NotApplicable;
+    std::string Detail;
+  };
+  UnknownInfo LastUnknown;
 
   // --- Assumption-based solving ---
   // The assumptions of the most recent checkSatAssuming() call, kept so
@@ -406,16 +547,52 @@ protected:
   bool UnsatAssumptionsValid = false;
   void invalidateUnsatAssumptions();
 
-  /// Model bits of a bool/BV-sorted expression after a SAT check, used to
-  /// compare index terms by model value. Empty string when the sort is
-  /// unsupported or the model query fails.
-  std::string lazyIndexModelBits(const SMTExprRef &Exp);
+  // --- Model availability ---
+  // Gates every model getter. Set only by a check that answers SAT, and
+  // cleared by anything that invalidates the model — addConstraint(),
+  // push(), pop(), reset(), or a later check. Without this the getters
+  // reach a backend that has no model to give: each one then aborts,
+  // throws an uncaught exception, or (STP) fabricates a zero, all of
+  // which contradict the documented "returns an SMTError" contract.
+  bool ModelAvailable = false;
+  /// Scope guard for an axiom Camada generates itself. Use it exactly when
+  /// the axiom mentions no symbol the current model lacks: such an axiom is
+  /// a consequence of the formula already asserted, so a model satisfying
+  /// the formula satisfies it too. An axiom over freshly minted symbols
+  /// (an extensionality witness, an Ackermann read) does NOT qualify --
+  /// the model has no value for them and genuinely dies.
+  ///
+  /// Without this, merely building an array term after a SAT check destroys
+  /// the model, breaking the read-back loop consumers use to extract a
+  /// counterexample. Restores the unknown-reason too, which travels with
+  /// the model and is not derivable from it.
+  struct PreserveModelState {
+    SMTSolverImpl &S;
+    const bool Saved;
+    const UnknownInfo SavedUnknown;
+    explicit PreserveModelState(SMTSolverImpl &Solver)
+        : S(Solver), Saved(Solver.ModelAvailable),
+          SavedUnknown(Solver.LastUnknown) {}
+    ~PreserveModelState() {
+      S.ModelAvailable = Saved;
+      S.LastUnknown = SavedUnknown;
+    }
+  };
+  /// The SMTError every model getter returns when no model is available.
+  /// Takes the queried expression only to name the backend in the error.
+  static SMTError noModelError(const SMTExprRef &Exp) {
+    return SMTError{SMTErrorCode::InvalidUsage, Exp->getBackendKind(),
+                    "No model is available: the last check did not return "
+                    "SAT, or the solver was modified since"};
+  }
 
   /// Sparse model for an expression that reaches a lazily lowered constant
   /// array, built from the tracked derivation chain instead of the backend
   /// model (the backend's model is unconstrained at indexes whose defaults
   /// were never instantiated).
   SMTResult<ArrayModel> lazyArrayModel(const SMTExprRef &Array);
+  SMTResult<ArrayModel> outsideArrayModel(const SMTExprRef &Array,
+                                          const SMTExprRef &Outside);
 
   /// Process-lifetime (see makeProcessLifetimeHandleState): handles keep a
   /// raw pointer to it, so it must stay readable after this solver dies.
@@ -444,13 +621,11 @@ protected:
 #endif
   }
 
-private:
 public:
-  SMTExprRef getBVZero1Expr() const;
-  SMTExprRef getBVOne1Expr() const;
-  SMTExprRef getBVZero2Expr() const;
-  SMTExprRef getBVZero3Expr() const;
-  SMTExprRef getBVZero4Expr() const;
+  /// The cached bit-vector literal for Value (-1, 0 or 1) at Width, or a null
+  /// ref when there is none: Width not built yet, or Value not one of the
+  /// three cached values.
+  SMTExprRef cachedSmallBVExpr(int64_t Value, unsigned Width) const;
   SMTExprRef getRMExpr(RM R) const;
   SMTExprRef getFPSpecialExpr(unsigned ExpWidth, unsigned SigWidth,
                               FPSpecialValueKind Kind, bool Sign);
@@ -459,6 +634,7 @@ public:
   SMTSortRef mkIntSort() override final;
   SMTSortRef mkRealSort() override final;
   SMTSortRef mkBVSort(const unsigned BitWidth) override final;
+  FPEncoding effectiveFPEncoding(FPEncoding Encoding) const;
   SMTSortRef mkRMSort(FPEncoding Encoding) override final;
   SMTSortRef mkFPSort(const unsigned ExpWidth, const unsigned SigWidth,
                       FPEncoding Encoding) override final;
@@ -473,6 +649,22 @@ public:
   SMTSortRef
   mkTupleSort(const std::vector<SMTSortRef> &ElementSorts) override final;
   void addConstraint(const SMTExprRef &Exp) override final;
+
+  /// Asserts an axiom Camada generated itself, keeping the model alive.
+  ///
+  /// Use this ONLY for an axiom every symbol of which the current model
+  /// already values. Such an axiom is a consequence of the formula already
+  /// asserted, so a model satisfying the formula satisfies it too, and
+  /// invalidating on it would destroy a live model for no reason: merely
+  /// building an array term after a SAT check would break the read-back
+  /// loop consumers use to extract a counterexample.
+  ///
+  /// Most internal axioms do NOT qualify, and call addConstraint()
+  /// directly: anything minting a symbol (an extensionality witness, an
+  /// Ackermann read, a lazy array default's first select at an index, an
+  /// FP-to-BV tie's uninterpreted function, an int-to-BV fresh variable)
+  /// leaves the model with no value for it, so the model genuinely dies.
+  void addInternalConstraint(const SMTExprRef &Exp);
   SMTExprRef mkBVAdd(const SMTExprRef &LHS,
                      const SMTExprRef &RHS) override final;
   SMTExprRef mkBVSub(const SMTExprRef &LHS,
@@ -538,6 +730,10 @@ public:
   SMTExprRef mkBVSDivOverflow(const SMTExprRef &LHS,
                               const SMTExprRef &RHS) override final;
   SMTExprRef mkBVNegOverflow(const SMTExprRef &Exp) override final;
+  SMTExprRef mkBVSShlOverflow(const SMTExprRef &LHS,
+                              const SMTExprRef &RHS) override final;
+  SMTExprRef mkBVUShlOverflow(const SMTExprRef &LHS,
+                              const SMTExprRef &RHS) override final;
   SMTExprRef mkNot(const SMTExprRef &Exp) override final;
   SMTExprRef mkEqual(const SMTExprRef &LHS,
                      const SMTExprRef &RHS) override final;
@@ -790,18 +986,38 @@ public:
   CheckResult check() override final;
 
   UnknownReason reasonUnknown() const override final {
-    return LastUnknownReason;
+    return LastUnknown.Reason;
+  }
+  std::string reasonUnknownDetail() const override final {
+    return LastUnknown.Detail;
   }
 
 protected:
   /// Called by a backend's checkImpl when it can tell why the search did
   /// not decide. Leaving it unset means Camada attributes the UNKNOWN to
   /// its own timeout, if one was configured, and to Incomplete otherwise.
-  void noteUnknownReason(UnknownReason Reason) { LastUnknownReason = Reason; }
+  void noteUnknownReason(UnknownReason Reason, std::string Detail = {}) {
+    LastUnknown = {Reason, std::move(Detail)};
+  }
 
 private:
-  /// Settles LastUnknownReason once the backend has answered.
+  /// The precondition mkForall and mkExists share.
+  void requireQuantifierOperands(const std::vector<SMTExprRef> &Vars,
+                                 const SMTExprRef &Body);
+  /// True when a BV rounding mode holds one of the five valid codes: it
+  /// is three bits wide, so codes 5 to 7 would act as a sixth mode.
+  SMTExprRef isValidBVRM(const SMTExprRef &R);
+  /// The conjunction of isValidBVRM over the BV rounding modes in Vars, or
+  /// null when there are none.
+  SMTExprRef validBoundRMs(const std::vector<SMTExprRef> &Vars);
+
+  /// Settles LastUnknown once the backend has answered.
   CheckResult finishCheck(CheckResult Result);
+  /// Runs a backend check. An exception out of it is the backend failing to
+  /// run the query (an internal error on valid input), so it answers UNKNOWN
+  /// with reason BackendError and the exception's text as the detail, rather
+  /// than ending the host.
+  CheckResult runBackendCheck(const std::function<CheckResult()> &Check);
 
 public:
   bool setTimeout(uint64_t Milliseconds) override final;
@@ -811,6 +1027,8 @@ public:
   SMTResult<std::vector<SMTExprRef>> getUnsatAssumptions() override final;
 
   bool supports(SolverFeature Feature) const override final;
+
+  void renew() override final;
 
   // --- Creation-time options ---
   //
@@ -853,6 +1071,11 @@ protected:
   virtual SMTExprRef rewrapExprImpl(const SMTExpr &Exp, const SMTSortRef &Sort,
                                     SMTExprKind Kind) = 0;
 
+  /// rewrapExprImpl keeping the expression's own sort.
+  SMTExprRef rewrapAs(const SMTExprRef &Exp, SMTExprKind Kind) {
+    return rewrapExprImpl(*Exp, Exp->Sort, Kind);
+  }
+
   virtual SMTSortRef mkBoolSortImpl() = 0;
 
   virtual SMTSortRef mkIntSortImpl();
@@ -874,11 +1097,6 @@ protected:
 
   virtual SMTSortRef mkTupleSortImpl(const std::vector<SMTSortRef> &);
 
-  /// Backends that natively support SMT-LIB datatypes (z3, cvc5, smtlib)
-  /// override this to true. Other backends (bitwuzla, mathsat, stp,
-  /// yices) inherit the default false and route tuple operations through
-  /// the Camada-managed lowering in camadatuple.cpp.
-
   /// SMT-LIB one-shot ack deadline; meaningless elsewhere.
   unsigned oneShotModelAckTimeoutMs() const {
     return Config.OneShotModelAckTimeoutMs;
@@ -897,6 +1115,11 @@ protected:
            arrayMode() != ArrayEncoding::Ackermann && nativeDatatypeSupport();
   }
 
+  /// Whether values of \p Sort are lowered by the common layer instead of
+  /// reaching the backend: the sort involves a tuple and the backend has no
+  /// native tuples (arrays of tuples decompose into per-leaf arrays).
+  bool lowersTuples(const SMTSortRef &Sort) const;
+
   /// Whether the backend implements SMT-LIB datatypes at all. A fixed
   /// property of the backend, unlike nativeTupleSupport() which also
   /// depends on what the caller asked for.
@@ -911,6 +1134,12 @@ protected:
 
   /// Int and Real sorts and arithmetic (mkIntSort, mkRealSort, mkArith*).
   virtual bool intRealArithmeticSupport() const { return true; }
+  /// What mkIntSort/mkRealSort abort with when the hook above says no. A
+  /// backend whose arithmetic exists but is switched off says how to switch
+  /// it on.
+  virtual std::string noIntRealArithmeticMessage(const char *Feature) const {
+    return std::string(Feature) + " is not supported by this backend";
+  }
 
   /// Quantified formulas (mkForall, mkExists).
   virtual bool quantifierSupport() const { return true; }
@@ -927,6 +1156,10 @@ protected:
 
   /// Whole-array model values (getArrayValues).
   virtual bool arrayModelSupport() const { return true; }
+  virtual bool renewSupport() const { return false; }
+  /// Replaces the backend's solver instance, keeping terms and sorts. Only
+  /// called when renewSupport() is true.
+  virtual void renewImpl() { unsupportedFeature("renew"); }
 
   /// A solve-time limit that the backend actually enforces.
   virtual bool timeoutSupport() const { return true; }
@@ -1028,6 +1261,9 @@ protected:
                                           const SMTExprRef &RHS);
 
   virtual SMTExprRef mkBVNegOverflowImpl(const SMTExprRef &Exp);
+
+  virtual SMTExprRef mkBVShlOverflowImpl(const SMTExprRef &LHS,
+                                         const SMTExprRef &RHS, bool IsSigned);
 
   virtual SMTExprRef mkNotImpl(const SMTExprRef &Exp) = 0;
 
@@ -1156,6 +1392,11 @@ protected:
   virtual SMTExprRef mkFPToFPImpl(const SMTExprRef &From, const SMTSortRef &To,
                                   const SMTExprRef &R);
 
+  /// Shared body of mkSBVToFPImpl/mkUBVToFPImpl (camadafp.cpp).
+  SMTExprRef bvToFPCore(const SMTExprRef &From, const SMTExprRef &Magnitude,
+                        const SMTExprRef &SgnBit, const SMTSortRef &To,
+                        const SMTExprRef &R, SMTExprKind Kind);
+
   virtual SMTExprRef mkSBVToFPImpl(const SMTExprRef &From, const SMTSortRef &To,
                                    const SMTExprRef &R);
 
@@ -1221,6 +1462,14 @@ protected:
 
   virtual SMTResult<SMTExprRef>
   getArrayElementImpl(const SMTExprRef &Array, const SMTExprRef &Index) = 0;
+
+  /// Reads one array element through the generic model getters and rebuilds
+  /// it as a Camada constant. For backends whose model API cannot hand back
+  /// an element term directly (STP, Yices); the others evaluate the select
+  /// natively instead.
+  SMTResult<SMTExprRef> getArrayElementByModelValue(const SMTExprRef &Array,
+                                                    const SMTExprRef &Index,
+                                                    const char *SortErrorMsg);
 
   /// Walk the backend model's representation of Array (store chains over a
   /// constant array, function interpretations, ...) into an ArrayModel.
@@ -1300,8 +1549,6 @@ protected:
 
   /// Only dispatched right after checkSatAssumingImpl returned UNSAT for a
   /// non-empty assumption set (the wrapper answers the trivial cases).
-  /// Native backends map the solver's core back to the SMTExprRefs stored
-  /// in LastAssumptions.
   virtual SMTResult<std::vector<SMTExprRef>> getUnsatAssumptionsImpl();
 
   /// Backend feature bits for everything supports() cannot answer from
@@ -1315,10 +1562,8 @@ protected:
 
   virtual void popImpl(unsigned nscopes) = 0;
 
-  virtual void dumpImpl();
   virtual void dumpImpl(std::string &Out);
 
-  virtual void dumpModelImpl();
   virtual void dumpModelImpl(std::string &Out);
 
   virtual SMTSortRef mkBVFPSortImpl(const unsigned ExpWidth,
@@ -1338,6 +1583,9 @@ private:
   /// so a backend cannot cache a field and drift from the caller's request,
   /// and a field a backend has no use for simply never gets read.
   const SolverConfig Config;
+  /// Fixed by the concrete backend, so it stays valid while the expression
+  /// caches are empty during reset() and destruction.
+  const SMTBackendKind Kind;
 };
 
 } // namespace camada

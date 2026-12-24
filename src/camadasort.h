@@ -254,13 +254,19 @@ public:
   /// Returns whether the solver width matches our internal representation.
   bool validateSortWidth() const;
 
-#ifndef NDEBUG
+  // Present in every build: the inline makeSortRef/makeExprRef in
+  // camadaimpl.h use it, and a client's NDEBUG may differ from the library's.
   bool isWidthValidated() const { return WidthValidated; }
   void markWidthValidated() { WidthValidated = true; }
-#endif
 
   virtual void dump() const;
   virtual void dump(std::string &Out) const;
+
+  /// A short one-line rendering for diagnostics -- "(_ BitVec 32)",
+  /// "Float(8, 24)", "(Array (_ BitVec 8) Bool)". Unlike dump(), which is a
+  /// multi-line debugging aid, this is meant to be embedded in an error
+  /// message naming the sort that was wrong.
+  std::string describe() const;
 
 protected:
   unsigned getStoredWidth() const;
@@ -268,9 +274,7 @@ protected:
   SMTSortKind Kind;
   SortData Data;
   mutable unsigned SolverWidth = 0;
-#ifndef NDEBUG
   bool WidthValidated = false;
-#endif
 };
 
 inline bool operator==(SMTSortRef const &LHS, SMTSortRef const &RHS) {
@@ -281,6 +285,10 @@ inline bool operator==(SMTSortRef const &LHS, SMTSortRef const &RHS) {
              RHSValid = static_cast<bool>(RHS);
   if (!LHSValid || !RHSValid)
     return LHSValid == RHSValid;
+  // Sorts are hash-consed per solver, so the same handle is the common case
+  // in every binary wrapper's sort check; skip the structural walk for it.
+  if (LHS.get() == RHS.get())
+    return true;
   return (*LHS == *RHS);
 }
 

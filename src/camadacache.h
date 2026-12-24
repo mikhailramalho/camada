@@ -26,12 +26,23 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace camada {
 
 class SMTSort;
 enum class FPSpecialValueKind : uint8_t { NaN, Zero, Inf, One };
+
+// Boost-style hash combine.
+inline void hashCombine(std::size_t &Hash, std::size_t Value) noexcept {
+  Hash ^= static_cast<std::size_t>(Value + 0x9e3779b97f4a7c15ULL + (Hash << 6) +
+                                   (Hash >> 2));
+}
+
+inline void combineSortHash(std::size_t &Hash, const SMTSort *Sort) {
+  hashCombine(Hash, reinterpret_cast<std::uintptr_t>(Sort));
+}
 
 struct FPSortCacheKey {
   unsigned ExpWidth;
@@ -78,9 +89,9 @@ struct ArraySortCacheKey {
 
 struct ArraySortCacheKeyHash {
   std::size_t operator()(const ArraySortCacheKey &Key) const {
-    auto Index = reinterpret_cast<std::uintptr_t>(Key.IndexSort);
-    auto Element = reinterpret_cast<std::uintptr_t>(Key.ElementSort);
-    return static_cast<std::size_t>(Index ^ (Element << 1));
+    std::size_t Hash = reinterpret_cast<std::uintptr_t>(Key.IndexSort);
+    combineSortHash(Hash, Key.ElementSort);
+    return Hash;
   }
 };
 
@@ -117,14 +128,21 @@ struct SmallTupleSortCacheKey {
   }
 };
 
+// Hash for a pair of hashable keys, such as two expression pointers.
+struct PairKeyHash {
+  template <class A, class B>
+  std::size_t operator()(const std::pair<A, B> &Key) const noexcept {
+    std::size_t Hash = std::hash<A>{}(Key.first);
+    hashCombine(Hash, std::hash<B>{}(Key.second));
+    return Hash;
+  }
+};
+
 struct TupleSortCacheKeyHash {
   std::size_t operator()(const TupleSortCacheKey &Key) const {
     std::size_t Hash = 1469598103934665603ULL;
-    for (const SMTSort *Sort : Key.ElementSorts) {
-      auto Ptr = reinterpret_cast<std::uintptr_t>(Sort);
-      Hash ^= static_cast<std::size_t>(Ptr + 0x9e3779b97f4a7c15ULL +
-                                       (Hash << 6) + (Hash >> 2));
-    }
+    for (const SMTSort *Sort : Key.ElementSorts)
+      combineSortHash(Hash, Sort);
     return Hash;
   }
 };
@@ -133,11 +151,8 @@ struct FunctionSortCacheKeyHash {
   std::size_t operator()(const FunctionSortCacheKey &Key) const {
     std::size_t Hash = reinterpret_cast<std::uintptr_t>(Key.CodomainSort) *
                        1469598103934665603ULL;
-    for (const SMTSort *Sort : Key.DomainSorts) {
-      auto Ptr = reinterpret_cast<std::uintptr_t>(Sort);
-      Hash ^= static_cast<std::size_t>(Ptr + 0x9e3779b97f4a7c15ULL +
-                                       (Hash << 6) + (Hash >> 2));
-    }
+    for (const SMTSort *Sort : Key.DomainSorts)
+      combineSortHash(Hash, Sort);
     return Hash;
   }
 };
@@ -145,11 +160,8 @@ struct FunctionSortCacheKeyHash {
 struct SmallTupleSortCacheKeyHash {
   std::size_t operator()(const SmallTupleSortCacheKey &Key) const {
     std::size_t Hash = 1469598103934665603ULL ^ Key.Size;
-    for (uint8_t I = 0; I < Key.Size; ++I) {
-      auto Ptr = reinterpret_cast<std::uintptr_t>(Key.ElementSorts[I]);
-      Hash ^= static_cast<std::size_t>(Ptr + 0x9e3779b97f4a7c15ULL +
-                                       (Hash << 6) + (Hash >> 2));
-    }
+    for (uint8_t I = 0; I < Key.Size; ++I)
+      combineSortHash(Hash, Key.ElementSorts[I]);
     return Hash;
   }
 };
@@ -175,22 +187,17 @@ struct SmallFunctionSortCacheKeyHash {
     std::size_t Hash = reinterpret_cast<std::uintptr_t>(Key.CodomainSort) *
                        1469598103934665603ULL;
     Hash ^= Key.Size;
-    for (uint8_t I = 0; I < Key.Size; ++I) {
-      auto Ptr = reinterpret_cast<std::uintptr_t>(Key.DomainSorts[I]);
-      Hash ^= static_cast<std::size_t>(Ptr + 0x9e3779b97f4a7c15ULL +
-                                       (Hash << 6) + (Hash >> 2));
-    }
+    for (uint8_t I = 0; I < Key.Size; ++I)
+      combineSortHash(Hash, Key.DomainSorts[I]);
     return Hash;
   }
 };
 
-struct SymbolExprCacheKey {
+/// One symbol made under a name: the cache maps each name to these, the
+/// first one's sort being the sort that owns the plain name.
+struct SymbolCacheEntry {
   const SMTSort *Sort;
-  std::string Name;
-
-  bool operator==(const SymbolExprCacheKey &Other) const {
-    return Sort == Other.Sort && Name == Other.Name;
-  }
+  SMTExprRef Exp;
 };
 
 struct FPSpecialExprCacheKey {
@@ -226,17 +233,9 @@ struct FPSpecialExprCacheKeyHash {
 
 struct FPConstExprCacheKeyHash {
   std::size_t operator()(const FPConstExprCacheKey &Key) const {
-    auto SortPtr = reinterpret_cast<std::uintptr_t>(Key.Sort);
-    auto BitsHash = std::hash<std::string>{}(Key.Bits);
-    return static_cast<std::size_t>(SortPtr ^ (BitsHash << 1));
-  }
-};
-
-struct SymbolExprCacheKeyHash {
-  std::size_t operator()(const SymbolExprCacheKey &Key) const {
-    auto SortPtr = reinterpret_cast<std::uintptr_t>(Key.Sort);
-    auto NameHash = std::hash<std::string>{}(Key.Name);
-    return static_cast<std::size_t>(SortPtr ^ (NameHash << 1));
+    std::size_t Hash = std::hash<std::string>{}(Key.Bits);
+    combineSortHash(Hash, Key.Sort);
+    return Hash;
   }
 };
 

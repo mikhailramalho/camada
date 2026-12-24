@@ -43,12 +43,67 @@ std::string getCamadaVersion();
 /// This class is responsible for wrapping all sorts and expression generation,
 /// through the mk* methods.
 ///
+/// Failure model:
+///
+/// Camada splits failures into ones the caller could have prevented and ones
+/// it could not. The first kind aborts, the second is reported.
+///
+///   * Caller error aborts via fatalError(). Passing the wrong sort, a zero
+///     width, a stale or foreign handle, a reserved `__CAMADA_` symbol name,
+///     or an out-of-range enum is a bug in the calling code, not a runtime
+///     condition. Most of camada's abort sites are this kind. They stay
+///     aborts deliberately: returning SMTResult from every mk* method would
+///     force error handling at thousands of call sites that cannot fail,
+///     and a caller who wrote the wrong sort has nothing to recover to.
+///     This is the same division LLVM draws between assertions and
+///     recoverable errors. Where the abort text names the operation and the
+///     sorts involved, it is meant to be read directly -- see mkEqual.
+///
+///   * Missing build configuration aborts. "Camada was not compiled with Z3
+///     support" is settled on the first run of a build, not per input, so
+///     the create*Solver() factories for a backend that was compiled out
+///     abort rather than return an error every caller would have to check.
+///
+///   * Environment and backend failures are reported, never fatal. A
+///     process, file descriptor, or memory limit that stops camada from
+///     starting a child solver, and a backend that starts but then refuses
+///     a command, returns garbage, or dies mid-solve, are conditions a
+///     long-running consumer can neither predict nor prevent. These arrive
+///     as SMTResult<T> holding an SMTError -- see createSMTLIBSolver(), the
+///     model getters, and getUnsatAssumptions(). The in-process factories
+///     (createZ3Solver() and friends) return a bare SMTSolverRef because
+///     they link the backend directly: there is no child to spawn and no
+///     pipe to lose, so they have no environment failure to report.
+///     Constructing SMTLIBSolver directly rather than through its factory
+///     bypasses that reporting: a constructor has no error channel, so it
+///     leaves the object half-built and the failure readable through
+///     SMTLIBSolver::setupError(). Prefer the factory.
+///
+///   * Camada does not abort on valid input the caller could not have
+///     checked first. Where a backend cannot do something camada either
+///     does it itself in the common layer or answers through
+///     supports(SolverFeature) beforehand, so the caller can branch. The
+///     one abort of this shape that remains -- MathSAT's lack of a native
+///     round-to-away term -- is queryable as
+///     SolverFeature::NativeRoundToAway and has FPEncoding::BV as a
+///     working escape hatch.
+///
+/// Two backend-failure paths are known exceptions, both on the SMT-LIB pipe
+/// backend and both after construction has succeeded: a child that rejects
+/// a declaration command (makeSMTLIBExpr) or closes the pipe during reset()
+/// still aborts, because those sit on void hot paths whose signatures every
+/// expression builder shares. Reporting them would mean making construction
+/// fallible everywhere, which this model rejects.
+///
 /// Threading contract:
 ///   * An SMTSolver instance is NOT thread-safe. All mutating and querying
 ///     methods (mk*, addConstraint, push/pop, check, get*, reset, dump...)
 ///     must be serialized by the caller; a single solver is intended for use
 ///     from one thread at a time. Concurrent solving should be done with one
-///     solver per thread.
+///     solver per thread. Yices is the exception for checkSatAssuming: its
+///     term tables are process-wide and 2.8.0 reads them unlocked there, so
+///     it must not run while another thread uses Yices (see
+///     docs/backends.md).
 ///   * SMTExprRef and SMTSortRef handles are nullable and copyable, and may
 ///     be read concurrently from any thread as long as no thread calls
 ///     reset() or destroys the solver meanwhile. The liveness check catches
@@ -232,6 +287,18 @@ public:
   /// SMT-LIB's bvnego.
   virtual SMTExprRef mkBVNegOverflow(const SMTExprRef &Exp) = 0;
 
+  /// Creates a boolean predicate that is true iff the infinitely-precise
+  /// value LHS * 2^RHS is not representable at the operands' bit-width, with
+  /// LHS read as signed (mkBVSShlOverflow) or unsigned (mkBVUShlOverflow) and
+  /// RHS as an unsigned amount. An amount of at least the width overflows
+  /// unless LHS is zero. This is the mathematical rule: it does not reject a
+  /// negative LHS, which a C front end that treats that as undefined has to
+  /// test itself. SMT-LIB has no such operator, so it is built from bvshl.
+  virtual SMTExprRef mkBVSShlOverflow(const SMTExprRef &LHS,
+                                      const SMTExprRef &RHS) = 0;
+  virtual SMTExprRef mkBVUShlOverflow(const SMTExprRef &LHS,
+                                      const SMTExprRef &RHS) = 0;
+
   /// Creates a boolean not operation
   virtual SMTExprRef mkNot(const SMTExprRef &Exp) = 0;
 
@@ -278,6 +345,9 @@ public:
   virtual SMTExprRef mkArithShl(const SMTExprRef &Exp, unsigned Amount) = 0;
 
   /// Creates an integer shift-left operation, equivalent to lhs * 2^rhs.
+  /// Needs a native power with a symbolic exponent (Z3, cvc5, MathSAT); the
+  /// Yices and SMT-LIB pipe backends abort here. Use the constant-amount
+  /// overload there.
   virtual SMTExprRef mkArithShl(const SMTExprRef &LHS,
                                 const SMTExprRef &RHS) = 0;
 
@@ -406,11 +476,12 @@ public:
   // a C memory model does.
   //
   // An invalid operation on non-NaN operands (0/0, inf - inf, sqrt of a
-  // negative) has no payload to carry and builds a fresh NaN. mkFPAbs
+  // negative) has no payload to carry and builds the canonical quiet NaN
+  // (0x7FC00000 in binary32). mkFPAbs
   // keeps the payload and clears the sign without quieting, since
   // IEEE-754 treats it as a non-computational bit manipulation.
-  // mkFPToFP does not yet reposition the payload into the target
-  // format's significand; see issue #195.
+  // mkFPToFP moves the payload into the target format the way hardware
+  // does: left-aligned, so narrowing drops its low bits.
   //
   // On a native FP sort none of this is observable: the backend has one
   // abstract NaN, so any NaN result reads back as its canonical pattern.
@@ -692,12 +763,12 @@ public:
                                  const SMTSortRef &To) = 0;
 
   /// Converts a fixed-point value to an integer bit-vector of the given
-  /// width, rounding toward zero (the direction TR 18037 specifies for
-  /// fixed-point to integer conversion).
+  /// width, rounding under Mode (FXPRM::TowardZero is the direction TR
+  /// 18037 specifies for fixed-point to integer conversion).
   virtual SMTExprRef mkFXPToBV(const SMTExprRef &Exp, unsigned ToWidth,
                                FXPRM Mode) = 0;
 
-  /// True iff the toward-zero integer part does not fit the target
+  /// True iff the integer part rounded under Mode does not fit the target
   /// integer type's range: [0, 2^w-1] for an unsigned target,
   /// two's-complement bounds for a signed one. The plain mkFXPToBV needs
   /// no signedness parameter — its value bits are the integral part mod
@@ -706,7 +777,7 @@ public:
   virtual SMTExprRef mkFXPToBVOverflow(const SMTExprRef &Exp, unsigned ToWidth,
                                        bool ToSigned, FXPRM Mode) = 0;
 
-  /// Saturating fixed-point to integer conversion (round toward zero,
+  /// Saturating fixed-point to integer conversion (round under Mode,
   /// then clamp to the TARGET integer type's range — a negative source
   /// clamps to zero for an unsigned target.
   virtual SMTExprRef mkFXPToBVSat(const SMTExprRef &Exp, unsigned ToWidth,
@@ -811,15 +882,16 @@ public:
                                RM R) = 0;
 
   /// Converts a floating-point value to a fixed-point value, rounding
-  /// toward zero — C's float-to-fixed direction, which differs from
-  /// fixed-to-fixed narrowing (floor); both pinned by the execution
-  /// oracle. The value is meaningful only under the negation of
+  /// under Mode (FXPRM::TowardZero is C's float-to-fixed direction, which
+  /// differs from fixed-to-fixed narrowing's floor; both pinned by the
+  /// execution oracle). The value is meaningful only under the negation of
   /// mkFPToFXPOverflow (out-of-range, infinity, and NaN stay UB in C).
   virtual SMTExprRef mkFPToFXP(const SMTExprRef &Exp, const SMTSortRef &To,
                                FXPRM Mode) = 0;
 
   /// True iff the float-to-fixed conversion is undefined: NaN, +-infinity,
-  /// or the toward-zero result lies outside the target format's range.
+  /// or the result rounded under Mode lies outside the target format's
+  /// range.
   virtual SMTExprRef mkFPToFXPOverflow(const SMTExprRef &Exp,
                                        const SMTSortRef &To, FXPRM Mode) = 0;
 
@@ -865,6 +937,13 @@ public:
   /// Creates an existentially quantified formula over Vars with Body.
   virtual SMTExprRef mkExists(const std::vector<SMTExprRef> &Vars,
                               const SMTExprRef &Body) = 0;
+
+  /// A model is available only from a check() or checkSatAssuming() that
+  /// answered SAT, until the next solver mutation — addConstraint(),
+  /// push(), pop(), reset() — or the next check. Every getter below
+  /// reports InvalidUsage outside that window rather than reading
+  /// whatever the backend happens to return; UNKNOWN is outside it,
+  /// since most backends abort on a model query after one.
 
   /// If a model is available, returns the value of a given boolean symbol.
   ///
@@ -985,7 +1064,13 @@ public:
   /// Convenience method to create a bitvector from an integer in base 2
   virtual SMTExprRef mkBVFromBin(const std::string &Int) = 0;
 
-  /// Creates a new symbol, given a name and a sort
+  /// Creates a new symbol, given a name and a sort.
+  ///
+  /// A name belongs to one sort in the backend. The first sort a name is used
+  /// with keeps it verbatim; using the same name with another sort creates a
+  /// distinct symbol, which the backend (and so a dump, an SMT-LIB script or a
+  /// solver-side model) sees as `__CAMADA_alias<N>_<name>`. Names starting
+  /// with `__CAMADA_` are reserved for Camada's own encodings and are rejected.
   virtual SMTExprRef mkSymbol(const std::string &Name,
                               const SMTSortRef &Sort) = 0;
 
@@ -1090,6 +1175,12 @@ public:
   /// "unknown" is reported as Incomplete.
   virtual UnknownReason reasonUnknown() const = 0;
 
+  /// What the backend said about the failure behind reasonUnknown(), when it
+  /// said anything (the text of a Z3 exception, for instance); empty
+  /// otherwise, and always when reasonUnknown() is NotApplicable. Diagnostic
+  /// only: the wording is the backend's own.
+  virtual std::string reasonUnknownDetail() const = 0;
+
   /// Set a wall-clock time limit, in milliseconds, applied to each
   /// subsequent check() or checkSatAssuming() individually; 0 removes the
   /// limit. A check that hits the limit returns CheckResult::UNKNOWN and
@@ -1119,6 +1210,17 @@ public:
   /// Reset the solver and remove all constraints.
   virtual void reset() = 0;
 
+  /// Replace the backend's solver instance with a fresh one, keeping every
+  /// term and sort built so far valid. The new instance starts at scope 0
+  /// with none of the caller's constraints: the scope depth, the model and
+  /// the unsat assumptions are reset, and the caller asserts again whatever
+  /// it still needs. Camada asserts its own facts again (lazy and Ackermann
+  /// array axioms, fp-to-bits ties, rounding-mode bounds), and every scope-0
+  /// equality mkIEEEFPToBV has used to rewrite a term, since those rewrites
+  /// stay in effect. The options and the timeout carry over. Backends reporting
+  /// supports(SolverFeature::Renew) == false abort.
+  virtual void renew() = 0;
+
   /// Create a new assertion scope.
   virtual void push(unsigned nscopes = 1) = 0;
 
@@ -1131,7 +1233,10 @@ public:
   /// This reports what the backend is *capable* of, not how this instance
   /// was configured. A backend that makes unsat-assumption tracking opt-in
   /// still reports SolverFeature::UnsatAssumptions; ask
-  /// produceUnsatAssumptions() whether this solver has it enabled.
+  /// produceUnsatAssumptions() whether this solver has it enabled. The one
+  /// exception is a theory the backend's context is built without: Yices
+  /// reports SolverFeature::IntRealArithmetic only for a solver created with a
+  /// logic that includes arithmetic.
 
   virtual bool supports(SolverFeature Feature) const = 0;
 
@@ -1163,11 +1268,35 @@ public:
   /// Returns the solver name and version
   virtual std::string getSolverNameAndVersion() const = 0;
 
-  /// Dump formula
+  /// Which backend this is. Compare against this rather than parsing
+  /// getSolverNameAndVersion(), whose text is for humans.
+  virtual SolverKind getSolverKind() const = 0;
+
+  /// Dump the asserted formula, to stderr or into Out.
+  ///
+  /// Most backends emit an SMT-LIB script: declarations for every symbol the
+  /// assertions mention, each assertion wrapped in (assert ...), and a
+  /// trailing (check-sat). No (set-logic ...) is emitted, because Camada does
+  /// not track the fragment a formula ended up in and will not invent one; a
+  /// consumer replaying the script against a solver that demands the command
+  /// has to prepend the logic it wants.
+  ///
+  /// Two backends print their own language instead, because their API offers
+  /// no SMT-LIB writer: Yices prints Yices syntax ((bitvector 8), 0b0111,
+  /// bv-add, arrays as functions) and STP prints the CVC language. Those
+  /// dumps are for reading and for replaying against that same solver, not
+  /// for feeding to another one. Use the SMT-LIB backend for a portable
+  /// script.
   virtual void dump() = 0;
   virtual void dump(std::string &Out) = 0;
 
-  /// Dump Model
+  /// Writes the current model in the backend's own syntax, which differs
+  /// per backend and is meant for diagnostics rather than parsing.
+  ///
+  /// Writes nothing when there is no model to report -- outside the
+  /// availability window described above, or when the model binds no
+  /// symbol -- so an empty result is the "no model" signal, the same
+  /// condition on which the getters report InvalidUsage.
   virtual void dumpModel() = 0;
   virtual void dumpModel(std::string &Out) = 0;
 };
@@ -1217,15 +1346,22 @@ SMTSolverRef createSTPSolver(const SolverConfig &Config = {});
 /// The child must speak standard SMT-LIB on stdin/stdout. Camada sends
 /// `(set-option :print-success true)` to it at startup, so any solver that
 /// honors that contract works.
-SMTSolverRef createSMTLIBSolver(const std::vector<std::string> &Argv,
-                                const SolverConfig &Config = {});
+/// Returns an `SMTError` rather than a solver when the child cannot be
+/// started -- the host is out of file descriptors or process slots. That is
+/// an environment failure a caller can act on (retry, fall back to another
+/// backend), unlike the caller errors elsewhere in this API, which abort.
+/// A child that starts and then misbehaves is reported per operation, not
+/// here: execvp failure surfaces on the first exchange, since the fork
+/// itself succeeds.
+SMTResult<SMTSolverRef> createSMTLIBSolver(const std::vector<std::string> &Argv,
+                                           const SolverConfig &Config = {});
 
 /// Same as `createSMTLIBSolver(Argv)` but also tees the emitted SMT-LIB
 /// script to OutputPath (or stdout if OutputPath is "-") for offline
 /// reproduction.
-SMTSolverRef createSMTLIBSolver(const std::vector<std::string> &Argv,
-                                const std::string &OutputPath,
-                                const SolverConfig &Config = {});
+SMTResult<SMTSolverRef> createSMTLIBSolver(const std::vector<std::string> &Argv,
+                                           const std::string &OutputPath,
+                                           const SolverConfig &Config = {});
 
 } // namespace camada
 

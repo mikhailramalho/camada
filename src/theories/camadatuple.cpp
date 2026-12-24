@@ -24,8 +24,10 @@
 #include "../camadaerrors.h"
 #include "../core/camadaimpl.h"
 
-#include <algorithm>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
+#include <vector>
 
 namespace camada {
 
@@ -48,14 +50,8 @@ public:
 
   void dump(std::string &Out) const override {
     Out = "(CamadaTuple";
-    for (const auto &E : getTupleElementSorts()) {
-      Out += " ";
-      std::string ElemOut;
-      E->dump(ElemOut);
-      if (!ElemOut.empty() && ElemOut.back() == '\n')
-        ElemOut.pop_back();
-      Out += ElemOut;
-    }
+    for (const auto &E : getTupleElementSorts())
+      appendDumped(Out, *E);
     Out += ")\n";
   }
 
@@ -66,8 +62,8 @@ private:
 /// Tuple expression owned by the Camada layer. The SMTExpr::Kind
 /// discriminates between three shapes (Symbol / TupleConst / Ite) — no
 /// separate NodeKind is needed:
-///   - SMTExprKind::Symbol: lazy — per-field symbols minted on demand by
-///     mkTupleSelect
+///   - SMTExprKind::Symbol: per-field symbols declared with the tuple
+///     symbol and looked up by mkTupleSelect
 ///   - SMTExprKind::TupleConst: eager — components stored verbatim
 ///   - SMTExprKind::Ite: lazy — distributes over fields when selected
 class CamadaTupleExpr : public SMTExpr {
@@ -100,14 +96,8 @@ public:
       return;
     case SMTExprKind::TupleConst: {
       Out = "(CamadaTupleValue";
-      for (const auto &E : Elements) {
-        Out += " ";
-        std::string ElemOut;
-        E->dump(ElemOut);
-        if (!ElemOut.empty() && ElemOut.back() == '\n')
-          ElemOut.pop_back();
-        Out += ElemOut;
-      }
+      for (const auto &E : Elements)
+        appendDumped(Out, *E);
       Out += ")\n";
       return;
     }
@@ -188,14 +178,8 @@ public:
 
   void dump(std::string &Out) const override {
     Out = "(CamadaTupleArray";
-    for (const auto &L : LeafSorts) {
-      Out += " ";
-      std::string LeafOut;
-      L->dump(LeafOut);
-      if (!LeafOut.empty() && LeafOut.back() == '\n')
-        LeafOut.pop_back();
-      Out += LeafOut;
-    }
+    for (const auto &L : LeafSorts)
+      appendDumped(Out, *L);
     Out += ")\n";
   }
 
@@ -221,14 +205,8 @@ public:
 
   void dump(std::string &Out) const override {
     Out = "(CamadaTupleArray";
-    for (const auto &L : LeafArrays) {
-      Out += " ";
-      std::string LeafOut;
-      L->dump(LeafOut);
-      if (!LeafOut.empty() && LeafOut.back() == '\n')
-        LeafOut.pop_back();
-      Out += LeafOut;
-    }
+    for (const auto &L : LeafArrays)
+      appendDumped(Out, *L);
     Out += ")\n";
   }
 
@@ -342,21 +320,22 @@ SMTExprRef assembleFromLeaves(SMTSolverImpl &Solver, const SMTSortRef &Sort,
 
 SMTSortRef mkCamadaTupleSort(SMTSolverImpl &Solver,
                              const std::vector<SMTSortRef> &ElementSorts) {
-  // Pick the backend kind from the first element when available; for
-  // empty tuples, the bool sort gives us the same backend kind without
-  // needing a dedicated solver-level accessor.
-  SMTBackendKind BackendKind = ElementSorts.empty()
-                                   ? Solver.mkBoolSort()->getBackendKind()
-                                   : ElementSorts.front()->getBackendKind();
-  return Solver.makeSortRef(CamadaTupleSort(BackendKind, ElementSorts));
+  return Solver.makeSortRef(
+      CamadaTupleSort(Solver.backendKind(), ElementSorts));
 }
 
 SMTExprRef mkCamadaTupleSymbol(SMTSolverImpl &Solver, const std::string &Name,
                                const SMTSortRef &Sort) {
   fatalErrorIf(!Sort->isTupleSort(),
                "mkCamadaTupleSymbol called on non-tuple sort");
-  return Solver.makeExprRef<CamadaTupleExpr>(
+  SMTExprRef Tuple = Solver.makeExprRef<CamadaTupleExpr>(
       SMTExprKind::Symbol, Sort->getBackendKind(), Sort, Name);
+  // Declare the field symbols now: a BV rounding-mode field asserts its
+  // validity axiom when declared, which would drop the model if the
+  // first select came after a check.
+  for (unsigned I = 0; I < Sort->getTupleElementSorts().size(); ++I)
+    (void)mkCamadaTupleSelect(Solver, Tuple, I);
+  return Tuple;
 }
 
 SMTExprRef mkCamadaTuple(SMTSolverImpl &Solver,
@@ -381,7 +360,8 @@ SMTExprRef mkCamadaTupleSelect(SMTSolverImpl &Solver, const SMTExprRef &Tuple,
   const SMTSortRef &FieldSort = Tuple->Sort->getTupleElementSorts()[Index];
   switch (TE->getKind()) {
   case SMTExprKind::Symbol: {
-    // Synthesize a per-field symbol on demand. The reserved __CAMADA_tup_
+    // The per-field symbol, declared by mkCamadaTupleSymbol; this finds it
+    // in mkSymbolUnchecked's cache. The reserved __CAMADA_tup_
     // name space prevents collisions with user-supplied symbol names.
     std::string FieldName =
         "__CAMADA_tup_" + TE->SymbolName + "_" + std::to_string(Index);
@@ -389,10 +369,39 @@ SMTExprRef mkCamadaTupleSelect(SMTSolverImpl &Solver, const SMTExprRef &Tuple,
   }
   case SMTExprKind::TupleConst:
     return TE->Elements[Index];
-  case SMTExprKind::Ite:
-    return Solver.mkIte(TE->Cond,
-                        mkCamadaTupleSelect(Solver, TE->TrueTuple, Index),
-                        mkCamadaTupleSelect(Solver, TE->FalseTuple, Index));
+  case SMTExprKind::Ite: {
+    // A worklist with a memo rather than recursion: ite chains nest
+    // thousands deep, and DAGs that share branches would take exponential
+    // time (#311).
+    std::unordered_map<const SMTExpr *, SMTExprRef> Done;
+    std::vector<SMTExprRef> Stack{Tuple};
+    while (!Stack.empty()) {
+      const SMTExprRef Node = Stack.back();
+      if (Done.count(&*Node)) {
+        Stack.pop_back();
+        continue;
+      }
+      const CamadaTupleExpr *E = toCamadaTupleExpr(Node);
+      if (E->getKind() != SMTExprKind::Ite) {
+        Done.emplace(&*Node, mkCamadaTupleSelect(Solver, Node, Index));
+        Stack.pop_back();
+        continue;
+      }
+      auto T = Done.find(&*E->TrueTuple);
+      auto F = Done.find(&*E->FalseTuple);
+      if (T == Done.end() || F == Done.end()) {
+        if (T == Done.end())
+          Stack.push_back(E->TrueTuple);
+        if (F == Done.end())
+          Stack.push_back(E->FalseTuple);
+        continue;
+      }
+      SMTExprRef Result = Solver.mkIte(E->Cond, T->second, F->second);
+      Done.emplace(&*Node, Result);
+      Stack.pop_back();
+    }
+    return Done.at(&*Tuple);
+  }
   default:
     fatalError("Invalid CamadaTupleExpr SMTExprKind");
   }
@@ -587,35 +596,26 @@ SMTResult<ArrayModel> getCamadaTupleArrayValues(SMTSolverImpl &Solver,
   const SMTSortRef &ElementSort = Array->Sort->getElementSort();
 
   // Canonicalize an index by its model value (the ArrayModel contract is
-  // value-based, never term identity). Bool and BV index sorts are the
-  // only ones the lazy machinery produces entries for; anything else
-  // cannot be canonicalized.
-  auto indexBitsOf = [&](const SMTExprRef &Idx) -> std::string {
-    if (Idx->isBoolSort()) {
-      SMTResult<bool> V = Solver.getBool(Idx);
-      return V ? std::string(V.value() ? "1" : "0") : std::string();
-    }
-    if (Idx->isBVSort()) {
-      SMTResult<std::string> V = Solver.getBVInBin(Idx);
-      return V ? V.value() : std::string();
-    }
-    return std::string();
-  };
-
+  // value-based, never term identity). Only Bool, BV, Int and Real index
+  // sorts can be canonicalized.
+  // lazyIndexModelBits memoizes for the model's lifetime, which this
+  // assembly depends on: it re-reads each index once per leaf, so an
+  // unmemoized version costs (leaves * entries)^2 backend queries -- three
+  // seconds for an 800-entry four-field array.
   // The defined indexes are the union across leaves, canonicalized by
   // model value — aliased indexes across leaves merge to one tuple entry.
   // Keep the first index expression seen for each value; iteration order
   // is leaf-major so the result is deterministic.
   std::vector<SMTExprRef> IndexExprs;
   std::vector<std::string> IndexBits;
+  std::unordered_set<std::string> SeenIndexBits;
   for (const ArrayModel &M : LeafModels) {
     for (const auto &Entry : M.Entries) {
-      const std::string Bits = indexBitsOf(Entry.first);
+      const std::string Bits = Solver.lazyIndexModelBits(Entry.first);
       if (Bits.empty())
         return SMTError{SMTErrorCode::BackendError, Array->getBackendKind(),
                         "Could not canonicalize a tuple-array model index"};
-      if (std::find(IndexBits.begin(), IndexBits.end(), Bits) ==
-          IndexBits.end()) {
+      if (SeenIndexBits.insert(Bits).second) {
         IndexBits.push_back(Bits);
         IndexExprs.push_back(Entry.first);
       }
@@ -623,18 +623,27 @@ SMTResult<ArrayModel> getCamadaTupleArrayValues(SMTSolverImpl &Solver,
   }
 
   // Per leaf, resolve the value at a given index by its model value: the
-  // first matching entry wins, else the leaf base.
-  auto leafValueAt = [&](const ArrayModel &M, const std::string &Bits,
+  // first matching entry wins, else the leaf base. Indexed once per leaf
+  // rather than rescanned per (index, leaf) pair.
+  std::vector<std::unordered_map<std::string, SMTExprRef>> LeafByBits;
+  LeafByBits.reserve(LeafModels.size());
+  for (const ArrayModel &M : LeafModels) {
+    std::unordered_map<std::string, SMTExprRef> ByBits;
+    ByBits.reserve(M.Entries.size());
+    for (const auto &Entry : M.Entries)
+      ByBits.emplace(Solver.lazyIndexModelBits(Entry.first), Entry.second);
+    LeafByBits.push_back(std::move(ByBits));
+  }
+  auto leafValueAt = [&](std::size_t Leaf, const std::string &Bits,
                          bool &Found) -> SMTExprRef {
-    for (const auto &Entry : M.Entries) {
-      if (indexBitsOf(Entry.first) == Bits) {
-        Found = true;
-        return Entry.second;
-      }
-    }
-    if (M.Base) {
+    const auto &ByBits = LeafByBits[Leaf];
+    if (auto It = ByBits.find(Bits); It != ByBits.end()) {
       Found = true;
-      return M.Base;
+      return It->second;
+    }
+    if (LeafModels[Leaf].Base) {
+      Found = true;
+      return LeafModels[Leaf].Base;
     }
     Found = false;
     return {};
@@ -644,14 +653,14 @@ SMTResult<ArrayModel> getCamadaTupleArrayValues(SMTSolverImpl &Solver,
   for (std::size_t K = 0; K < IndexExprs.size(); ++K) {
     std::vector<SMTExprRef> LeafValues;
     LeafValues.reserve(LeafModels.size());
-    for (const ArrayModel &M : LeafModels) {
+    for (std::size_t L = 0; L < LeafModels.size(); ++L) {
       bool Found = false;
-      SMTExprRef V = leafValueAt(M, IndexBits[K], Found);
+      SMTExprRef V = leafValueAt(L, IndexBits[K], Found);
       if (!Found)
-        return SMTError{SMTErrorCode::UnsupportedOperation,
-                        Array->getBackendKind(),
-                        "A tuple-array leaf has no value at a defined index "
-                        "and no base default"};
+        return SMTSolverImpl::unsupportedError(
+            Array->getBackendKind(),
+            "A tuple-array leaf has no value at a defined index and no base "
+            "default");
       LeafValues.push_back(V);
     }
     std::size_t Pos = 0;

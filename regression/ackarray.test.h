@@ -1,3 +1,5 @@
+#pragma once
+
 #ifndef CAMADA_REGRESSION_ACKARRAY_TEST_H_
 #define CAMADA_REGRESSION_ACKARRAY_TEST_H_
 
@@ -201,6 +203,44 @@ inline void ack_const_array_semantics(const camada::SMTSolverRef &solver) {
   REQUIRE(solver->check() == camada::CheckResult::UNSAT);
 }
 
+// b == store(a, 1, 42): the store holds for b only, a keeps its own
+// value at 1, and b's value at any other index carries over to a (#239).
+inline void ack_store_link_model(const camada::SMTSolverRef &solver) {
+  auto bv8 = solver->mkBVSort(8);
+  auto arrsort = solver->mkArraySort(bv8, bv8);
+  auto a = solver->mkSymbol("a", arrsort);
+  auto b = solver->mkSymbol("b", arrsort);
+  auto one = solver->mkBVFromDec(1, 8);
+  auto five = solver->mkBVFromDec(5, 8);
+  solver->addConstraint(solver->mkEqual(
+      b, solver->mkArrayStore(a, one, solver->mkBVFromDec(42, 8))));
+  solver->addConstraint(solver->mkEqual(solver->mkArraySelect(a, one),
+                                        solver->mkBVFromDec(7, 8)));
+  solver->addConstraint(solver->mkEqual(solver->mkArraySelect(b, five),
+                                        solver->mkBVFromDec(3, 8)));
+  REQUIRE(solver->check() == camada::CheckResult::SAT);
+
+  const auto at = [&](const camada::SMTExprRef &Arr,
+                      const camada::SMTExprRef &Idx) {
+    return solver->getBV(arrayElement(solver, Arr, Idx)).value();
+  };
+  REQUIRE(at(a, one) == 7);
+  REQUIRE(at(b, one) == 42);
+  REQUIRE(at(a, five) == 3);
+
+  auto model = solver->getArrayValues(a);
+  REQUIRE(model);
+  int seen = 0;
+  for (const auto &entry : model.value().Entries) {
+    auto idx = solver->getBV(entry.first).value();
+    if (idx == 1 || idx == 5) {
+      REQUIRE(solver->getBV(entry.second).value() == (idx == 1 ? 7 : 3));
+      ++seen;
+    }
+  }
+  REQUIRE(seen == 2);
+}
+
 // getArrayValues: stored indexes appear with their values; a constant
 // root reports its initializer as the base.
 inline void ack_array_model_values(const camada::SMTSolverRef &solver) {
@@ -267,6 +307,25 @@ inline void ack_fp_element_semantics(const camada::SMTSolverRef &solver) {
   REQUIRE(solver->getFP32(at9));
 }
 
+// Native rounding-mode elements: an unconstrained read used to abort
+// because the default synthesis had no RM arm. Kept out of the flat
+// driver: the STP pipe child has no FP theory.
+inline void ack_rm_element_default(const camada::SMTSolverRef &solver) {
+  if (!solver->supports(camada::SolverFeature::NativeFloatingPoint))
+    return;
+  auto a = solver->mkSymbol(
+      "a", solver->mkArraySort(solver->mkBVSort(8),
+                               solver->mkRMSort(camada::FPEncoding::Native)));
+  solver->addConstraint(solver->mkEqual(
+      solver->mkArraySelect(a, solver->mkBVFromDec(1, 8)),
+      solver->mkRM(camada::RM::ROUND_TO_ZERO, camada::FPEncoding::Native)));
+  REQUIRE(solver->check() == camada::CheckResult::SAT);
+  auto at1 = solver->getRM(arrayElement(solver, a, solver->mkBVFromDec(1, 8)));
+  REQUIRE(at1);
+  REQUIRE(at1.value() == camada::RM::ROUND_TO_ZERO);
+  REQUIRE(solver->getRM(arrayElement(solver, a, solver->mkBVFromDec(3, 8))));
+}
+
 // checkSatAssuming over array constraints: congruence axioms are ordinary
 // journaled constraints, so they survive whichever mechanism the backend
 // uses (native assumptions or the push/assert/check/pop fallback).
@@ -296,7 +355,107 @@ inline void ack_check_sat_assuming(const camada::SMTSolverRef &solver) {
 // not an encoding one. ack_distinct_index_reads and
 // ack_check_sat_assuming do push/pop but create all reads at the outer
 // level, which is safe.
+// dumpModel must survive the Camada-owned nodes this encoding puts in the
+// symbol cache. A backend that walks that cache and casts every entry to
+// its own expression type builds a garbage term from an Ackermann array
+// symbol, which carries no backend term at all -- a SIGSEGV, not an error.
+// Ordinary symbols must still appear.
+inline void
+ack_dump_model_skips_camada_nodes(const camada::SMTSolverRef &solver) {
+  auto idxsort = solver->mkBVSort(8);
+  auto arr =
+      solver->mkSymbol("ackdump_arr", solver->mkArraySort(idxsort, idxsort));
+  auto plain = solver->mkSymbol("ackdump_plain", idxsort);
+  solver->addConstraint(
+      solver->mkEqual(solver->mkArraySelect(arr, solver->mkBVFromDec(0, 8)),
+                      solver->mkBVFromDec(3, 8)));
+  solver->addConstraint(solver->mkEqual(plain, solver->mkBVFromDec(9, 8)));
+  REQUIRE(solver->check() == camada::CheckResult::SAT);
+
+  std::string Dump;
+  solver->dumpModel(Dump);
+  REQUIRE(Dump.find("ackdump_plain") != std::string::npos);
+  // The array's content lives entirely in the reserved __CAMADA_ackread
+  // symbols, so a dump that filters those reports no array at all --
+  // which the assertion above cannot see.
+  REQUIRE(Dump.find("__CAMADA_ackread") != std::string::npos);
+}
+
+// The Ackermann resolver compares indexes by their model bits, which
+// Bool, BV, Int and Real produce. Int indexes used to be screened out.
+inline void ack_int_index_model(const camada::SMTSolverRef &solver) {
+  if (!solver->supports(camada::SolverFeature::IntRealArithmetic))
+    return;
+  // The SMT-LIB pipeline drives a child that may reject Int outright (the
+  // STP child answers `syntax error ... token: Int`), and the capability
+  // flag describes the wrapper, not the child.
+  if (solver->getSolverNameAndVersion().compare(0, 6, "SMTLIB") == 0)
+    return;
+  auto intsort = solver->mkIntSort();
+  auto arr = solver->mkSymbol(
+      "ackint_arr", solver->mkArraySort(intsort, solver->mkBVSort(8)));
+  auto i = solver->mkSymbol("ackint_i", intsort);
+  solver->addConstraint(solver->mkEqual(i, solver->mkInt(int64_t(1))));
+  solver->addConstraint(solver->mkEqual(solver->mkArraySelect(arr, i),
+                                        solver->mkBVFromDec(7, 8)));
+  REQUIRE(solver->check() == camada::CheckResult::SAT);
+  auto Elem = solver->getArrayElement(arr, solver->mkInt(int64_t(1)));
+  REQUIRE(Elem);
+  auto V = solver->getBV(Elem.value());
+  REQUIRE(V);
+  REQUIRE(V.value() == 7);
+  auto Values = solver->getArrayValues(arr);
+  REQUIRE(Values);
+  REQUIRE(Values.value().Entries.size() == 1);
+}
+
+// A native FP index has no model bits, so the query must report the gap
+// rather than abort -- it used to kill the process from ordinary public
+// API use.
+inline void
+ack_unsupported_index_sort_reports(const camada::SMTSolverRef &solver) {
+  if (!solver->supports(camada::SolverFeature::NativeFloatingPoint) ||
+      solver->getSolverNameAndVersion().compare(0, 6, "SMTLIB") == 0)
+    return;
+  auto fpsort = solver->mkFP32Sort(camada::FPEncoding::Native);
+  auto arr = solver->mkSymbol("ackfp_arr",
+                              solver->mkArraySort(fpsort, solver->mkBVSort(8)));
+  auto i = solver->mkSymbol("ackfp_i", fpsort);
+  solver->addConstraint(solver->mkEqual(solver->mkArraySelect(arr, i),
+                                        solver->mkBVFromDec(7, 8)));
+  REQUIRE(solver->check() == camada::CheckResult::SAT);
+  auto Elem = solver->getArrayElement(arr, i);
+  REQUIRE_FALSE(Elem);
+  REQUIRE(Elem.error().Code == camada::SMTErrorCode::UnsupportedOperation);
+  // getArrayValues hits the same limitation and must name it the same way,
+  // not report it as a backend malfunction a caller cannot act on.
+  auto Values = solver->getArrayValues(arr);
+  REQUIRE_FALSE(Values);
+  REQUIRE(Values.error().Code == camada::SMTErrorCode::UnsupportedOperation);
+}
+
+// A select used to recurse once per store and overflowed the stack at
+// about 7.5k stores, a normal depth for ESBMC memory models.
+inline void ack_deep_store_chain(const camada::SMTSolverRef &solver) {
+  auto bv = solver->mkBVSort(32);
+  auto a = solver->mkSymbol("deep_a", solver->mkArraySort(bv, bv));
+  auto k = solver->mkSymbol("deep_k", bv);
+  for (int I = 0; I < 20000; ++I)
+    a = solver->mkArrayStore(a, solver->mkBVAdd(k, solver->mkBVFromDec(I, 32)),
+                             solver->mkBVFromDec(I, 32));
+  auto sel = solver->mkArraySelect(a, solver->mkSymbol("deep_j", bv));
+  REQUIRE(sel->Sort == bv);
+}
+
 inline void ack_array_tests_flat(const camada::SMTSolverRef &solver) {
+  ack_unsupported_index_sort_reports(solver);
+  solver->reset();
+  ack_int_index_model(solver);
+  solver->reset();
+  ack_deep_store_chain(solver);
+  solver->reset();
+  ack_dump_model_skips_camada_nodes(solver);
+  solver->reset();
   ack_read_congruence(solver);
   solver->reset();
   ack_distinct_index_reads(solver);
@@ -310,6 +469,8 @@ inline void ack_array_tests_flat(const camada::SMTSolverRef &solver) {
   ack_internal_name_no_alias(solver);
   solver->reset();
   ack_array_model_values(solver);
+  solver->reset();
+  ack_store_link_model(solver);
   solver->reset();
   ack_fp_element_semantics(solver);
   solver->reset();
@@ -327,6 +488,8 @@ inline void ack_array_tests(const camada::SMTSolverRef &solver) {
   ack_ite_array_semantics(solver);
   solver->reset();
   ack_const_array_semantics(solver);
+  solver->reset();
+  ack_rm_element_default(solver);
 }
 
 #endif

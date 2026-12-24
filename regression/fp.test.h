@@ -1,3 +1,4 @@
+#pragma once
 
 #include "camada.h"
 
@@ -8,14 +9,36 @@
 #include <tuple>
 #include <utility>
 
+// mkIEEEFPToBV on a backend without a native op mints an uninterpreted
+// function and ties it to the operand. That tie names terms the current
+// model has no value for, so the model dies -- and the next getter must
+// say so rather than reaching a backend that has already discarded it.
+// Building the term after a check aborted on Bitwuzla and cvc5.
+inline void
+ieee_fp_to_bv_after_check_reports(const camada::SMTSolverRef &solver) {
+  auto bvsort = solver->mkBVSort(32);
+  auto x = solver->mkSymbol("ieeeuf_x", bvsort);
+  auto f = solver->mkSymbol("ieeeuf_f",
+                            solver->mkFP32Sort(camada::FPEncoding::Native));
+  solver->addConstraint(solver->mkEqual(x, solver->mkBVFromDec(5, 32)));
+  REQUIRE(solver->check() == camada::CheckResult::SAT);
+  REQUIRE(solver->getBVInBin(x).value() == "00000000000000000000000000000101");
+
+  (void)solver->mkIEEEFPToBV(f);
+
+  // Either the model survived (a backend with a native op never asserts a
+  // tie) or it did not -- but it must be reported, never thrown.
+  auto After = solver->getBVInBin(x);
+  if (!After)
+    REQUIRE(After.error().Code == camada::SMTErrorCode::InvalidUsage);
+  else
+    REQUIRE(After.value() == "00000000000000000000000000000101");
+}
+
 inline void fp_native_bv_predicate_parity(const camada::SMTSolverRef &solver) {
-  const auto backend = solver->mkBool(true)->getBackendKind();
-  if (backend != camada::SMTBackendKind::Bitwuzla &&
-      backend != camada::SMTBackendKind::CVC5 &&
-      backend != camada::SMTBackendKind::MathSAT &&
-      backend != camada::SMTBackendKind::Z3) {
+  // Parity between the native and BV encodings needs a native one to compare.
+  if (!solver->supports(camada::SolverFeature::NativeFloatingPoint))
     return;
-  }
 
   const auto check_predicate = [&](const std::string &name, auto predicate) {
     solver->reset();
@@ -131,13 +154,9 @@ inline void fp_sign_predicate_semantics(const camada::SMTSolverRef &solver) {
 }
 
 inline void fp_neg_nan_native_bv_parity(const camada::SMTSolverRef &solver) {
-  const auto backend = solver->mkBool(true)->getBackendKind();
-  if (backend != camada::SMTBackendKind::Bitwuzla &&
-      backend != camada::SMTBackendKind::CVC5 &&
-      backend != camada::SMTBackendKind::MathSAT &&
-      backend != camada::SMTBackendKind::Z3) {
+  // Parity between the native and BV encodings needs a native one to compare.
+  if (!solver->supports(camada::SolverFeature::NativeFloatingPoint))
     return;
-  }
 
   const auto check_neg = [&](const std::string &name,
                              camada::FPNegBehavior behavior) {
@@ -331,12 +350,10 @@ inline void fp_arithmetics(const camada::SMTSolverRef &solver,
 
 inline void fp_round_to_away(const camada::SMTSolverRef &solver,
                              camada::FPEncoding Encoding) {
-  auto one = solver->mkFP32(1.0f, Encoding);
   if (Encoding == camada::FPEncoding::Native &&
-      one->getBackendKind() == camada::SMTBackendKind::MathSAT) {
-    // MathSAT's native FP API does not support ROUND_TO_AWAY.
+      !solver->supports(camada::SolverFeature::NativeRoundToAway))
     return;
-  }
+  auto one = solver->mkFP32(1.0f, Encoding);
   auto half_ulp = solver->mkFP32(std::ldexp(1.0f, -24), Encoding);
   auto rne = solver->mkRM(camada::RM::ROUND_TO_EVEN, Encoding);
   auto rna = solver->mkRM(camada::RM::ROUND_TO_AWAY, Encoding);
@@ -386,6 +403,17 @@ inline void fp_bv_conversions(const camada::SMTSolverRef &solver,
   solver->addConstraint(solver->mkEqual(signed_bv, all_ones));
   solver->addConstraint(solver->mkEqual(unsigned_bv, all_ones));
 
+  REQUIRE(solver->check() == camada::CheckResult::SAT);
+}
+
+// The unspecified result of converting NaN is internal: a user symbol with the
+// name the BV encoding once used for it stays a separate variable.
+inline void fp_to_bv_unspecified_is_internal(const camada::SMTSolverRef &solver,
+                                             camada::FPEncoding Encoding) {
+  auto nan_bv = solver->mkFPToUBV(solver->mkNaN32(false, Encoding), 8);
+  auto user = solver->mkSymbol("UNSPEC_FP8", solver->mkBVSort(8));
+  solver->addConstraint(solver->mkEqual(nan_bv, solver->mkBVFromDec(0, 8)));
+  solver->addConstraint(solver->mkEqual(user, solver->mkBVFromDec(1, 8)));
   REQUIRE(solver->check() == camada::CheckResult::SAT);
 }
 
@@ -460,6 +488,32 @@ inline void fp_ieee_bv_bitexact_roundtrip(const camada::SMTSolverRef &solver,
         solver->mkNot(solver->mkEqual(solver->mkIEEEFPToBV(g), pat)));
     REQUIRE(solver->check() == camada::CheckResult::SAT);
   }
+  solver->reset();
+
+  // 4. ... but re-asserting the same equality at the root restores it.
+  // The pending link is keyed by the hash-consed equality, so the scoped
+  // assert that could not commit must not consume it: consuming it there
+  // left this assert unable to establish provenance, silently falling
+  // back to the underspecified backend operation.
+  //
+  // Asserted UNSAT alone would not detect that -- a backend with a native
+  // fp.to_ieee_bv forces the bits either way. What only provenance gives
+  // is bit-exactness at NaN, where the backend operation is underspecified:
+  // assert h is a NaN whose payload the equality pins, then require the
+  // reported bits to match it exactly.
+  solver->reset();
+  {
+    auto h = solver->mkSymbol("sc_h", fp32());
+    auto nanPat = solver->mkBVFromDec(0x7FC00001, 32);
+    auto eq = solver->mkEqual(h, solver->mkBVToIEEEFP(nanPat, fp32()));
+    solver->push();
+    solver->addConstraint(eq);
+    solver->pop();
+    solver->addConstraint(eq);
+    solver->addConstraint(
+        solver->mkNot(solver->mkEqual(solver->mkIEEEFPToBV(h), nanPat)));
+    REQUIRE(solver->check() == camada::CheckResult::UNSAT);
+  }
 }
 
 // Regression for the second ESBMC fp.to_ieee_bv report
@@ -505,6 +559,21 @@ inline void fp_ieee_bv_consistency(const camada::SMTSolverRef &solver,
     solver->addConstraint(solver->mkNot(
         solver->mkEqual(bits, solver->mkBVFromDec(0x3FC00000, 32))));
     REQUIRE(solver->check() == camada::CheckResult::UNSAT);
+  }
+}
+
+// A float with no known bits can be any NaN, as on real hardware. Bitwuzla's
+// patched fp.to_ieee_bv packs every NaN as the one quiet NaN, which made
+// `memcpy(&u, &f, 4); assert(u != 0x7fc00001)` verify for a nondet f.
+inline void fp_ieee_bv_any_nan_pattern(const camada::SMTSolverRef &solver,
+                                       camada::FPEncoding Encoding) {
+  for (int64_t Pattern : {0x7fc00001LL, 0xff800001LL}) {
+    solver->reset();
+    INFO("pattern " << Pattern);
+    auto f = solver->mkSymbol("anynan_f", solver->mkFP32Sort(Encoding));
+    solver->addConstraint(solver->mkEqual(solver->mkIEEEFPToBV(f),
+                                          solver->mkBVFromDec(Pattern, 32)));
+    REQUIRE(solver->check() == camada::CheckResult::SAT);
   }
 }
 
@@ -814,6 +883,81 @@ inline void fp_fma_host_oracle(const camada::SMTSolverRef &solver,
     solver->addConstraint(solver->mkNot(solver->mkFPEqual(got, want)));
     REQUIRE(solver->check() == camada::CheckResult::UNSAT);
   }
+}
+
+// FMA under each directed rounding mode, with a literal mode and with a
+// symbol fixed to it. The exact result sits half way between two floats, so
+// every mode picks a side and a backend that ignored the mode (MathSAT's FMA
+// once ran its symbolic rounding-mode chain over the literal and rounded
+// every case down, and with a symbol it built a broken model) fails at least
+// one of them. Round to away is left out: MathSAT has no such mode.
+inline void fp_fma_rounding_modes(const camada::SMTSolverRef &solver,
+                                  camada::FPEncoding Encoding) {
+  const float Tiny = std::ldexp(1.0f, -24);
+  const float Up = std::nextafter(1.0f, 2.0f);
+  struct Case {
+    float X, Y, Z;
+    camada::RM Mode;
+    float Want;
+  };
+  const Case Cases[] = {
+      {Tiny, 1.0f, 1.0f, camada::RM::ROUND_TO_EVEN, 1.0f},
+      {Tiny, 1.0f, 1.0f, camada::RM::ROUND_TO_PLUS_INF, Up},
+      {Tiny, 1.0f, 1.0f, camada::RM::ROUND_TO_MINUS_INF, 1.0f},
+      {Tiny, 1.0f, 1.0f, camada::RM::ROUND_TO_ZERO, 1.0f},
+      {-Tiny, 1.0f, -1.0f, camada::RM::ROUND_TO_EVEN, -1.0f},
+      {-Tiny, 1.0f, -1.0f, camada::RM::ROUND_TO_PLUS_INF, -1.0f},
+      {-Tiny, 1.0f, -1.0f, camada::RM::ROUND_TO_MINUS_INF, -Up},
+      {-Tiny, 1.0f, -1.0f, camada::RM::ROUND_TO_ZERO, -1.0f},
+  };
+
+  // Read the result from the model: refuting the negated equality missed it.
+  for (const Case &C : Cases)
+    for (bool Symbolic : {false, true}) {
+      solver->reset();
+      auto rm = solver->mkRM(C.Mode, Encoding);
+      if (Symbolic) {
+        auto sym = solver->mkSymbol("rm", solver->mkRMSort(Encoding));
+        solver->addConstraint(solver->mkEqual(sym, rm));
+        rm = sym;
+      }
+      auto res = solver->mkSymbol("res", solver->mkFP32Sort(Encoding));
+      solver->addConstraint(solver->mkEqual(
+          res, solver->mkFPFMA(solver->mkFP32(C.X, Encoding),
+                               solver->mkFP32(C.Y, Encoding),
+                               solver->mkFP32(C.Z, Encoding), rm)));
+      INFO("fma(" << C.X << ", " << C.Y << ", " << C.Z << ") mode "
+                  << static_cast<int>(C.Mode) << (Symbolic ? " symbolic" : ""));
+      REQUIRE(solver->check() == camada::CheckResult::SAT);
+      auto Got = solver->getFP32(res);
+      REQUIRE(Got);
+      REQUIRE(Got.value() == C.Want);
+    }
+}
+
+// FPEncoding::Native on a backend with no native FP is the BV encoding, so the
+// two spellings are one sort. They used to be two cached sorts, which split
+// every map keyed on a sort pointer: a symbol made with either was a different
+// symbol, and an array of one did not accept the other's literals.
+inline void native_encoding_sort_identity(const camada::SMTSolverRef &solver) {
+  constexpr auto Native = camada::FPEncoding::Native;
+  constexpr auto BV = camada::FPEncoding::BV;
+  // The sort a literal carries is the sort the factory returns.
+  REQUIRE(solver->mkFP32(1.0f, Native)->Sort.get() ==
+          solver->mkFP32Sort(Native).get());
+  REQUIRE(solver->mkRM(camada::RM::ROUND_TO_EVEN, Native)->Sort.get() ==
+          solver->mkRMSort(Native).get());
+  if (solver->supports(camada::SolverFeature::NativeFloatingPoint))
+    return;
+
+  REQUIRE(solver->mkFP32Sort(Native).get() == solver->mkFP32Sort(BV).get());
+  REQUIRE(solver->mkRMSort(Native).get() == solver->mkRMSort(BV).get());
+  // One symbol, so two different values for it are a contradiction.
+  auto x = solver->mkSymbol("x", solver->mkFP32Sort(Native));
+  auto y = solver->mkSymbol("x", solver->mkFP32(1.0f, Native)->Sort);
+  solver->addConstraint(solver->mkFPEqual(x, solver->mkFP32(1.0f, Native)));
+  solver->addConstraint(solver->mkFPEqual(y, solver->mkFP32(2.0f, Native)));
+  REQUIRE(solver->check() == camada::CheckResult::UNSAT);
 }
 
 inline void fp_addsub_host_oracle(const camada::SMTSolverRef &solver,
@@ -1152,6 +1296,321 @@ inline void rm_model_value(const camada::SMTSolverRef &solver,
            Any.value() == camada::RM::ROUND_TO_ZERO));
 }
 
+// fp.to_fp on a NaN moves the payload the way hardware does: the
+// significand field is left-aligned, so widening pads it on the right and
+// narrowing drops its low bits, and the result is quiet. Values taken from
+// an x86-64 host.
+inline void fp_to_fp_nan_payload(const camada::SMTSolverRef &solver) {
+  const camada::FPEncoding Enc = camada::FPEncoding::BV;
+  const auto bin = [](const std::string &Hex) {
+    std::string Bits;
+    for (char C : Hex) {
+      const unsigned V = std::stoul(std::string(1, C), nullptr, 16);
+      for (int I = 3; I >= 0; --I)
+        Bits += (V >> I) & 1 ? '1' : '0';
+    }
+    return Bits;
+  };
+  struct Case {
+    const char *From;
+    unsigned FromE, ToE, ToS;
+    const char *Want;
+  };
+  const Case Cases[] = {
+      {"7fd55555", 8, 11, 52, "7ffaaaaaa0000000"},
+      {"7ffaaaaaaaaaaaaa", 11, 8, 23, "7fd55555"},
+      // Signalling: quieted after the move.
+      {"7ff5555555555555", 11, 8, 23, "7feaaaaa"},
+      // The payload narrows to zero, and the quiet bit keeps it a NaN.
+      {"7ff0000000000001", 11, 8, 23, "7fc00000"},
+      {"fff8000000000001", 11, 8, 23, "ffc00000"},
+  };
+  for (const Case &C : Cases) {
+    solver->reset();
+    auto got = solver->mkFPToFP(solver->mkFPFromBin(bin(C.From), C.FromE, Enc),
+                                solver->mkFPSort(C.ToE, C.ToS, Enc),
+                                solver->mkRM(camada::RM::ROUND_TO_EVEN, Enc));
+    const std::string Want = bin(C.Want);
+    auto rb = solver->mkSymbol("nan_bits", solver->mkBVSort(Want.size()));
+    solver->addConstraint(solver->mkEqual(rb, solver->mkIEEEFPToBV(got)));
+    INFO(C.From << " -> " << C.Want);
+    REQUIRE(solver->check() == camada::CheckResult::SAT);
+    auto v = solver->getBVInBin(rb);
+    REQUIRE(v);
+    REQUIRE(v.value() == Want);
+  }
+}
+
+// Subnormal sources under the BV encoding: the conversion collapsed the low
+// significand bits into a sticky before normalizing, folding away the bits
+// that mattered, and its exponent wrapped when the target's was narrower.
+// Expected bits are native Z3's.
+inline void fp_to_fp_subnormal_source(const camada::SMTSolverRef &solver) {
+  const camada::FPEncoding Enc = camada::FPEncoding::BV;
+  struct Case {
+    const char *From;
+    unsigned FromE, ToE, ToS;
+    camada::RM Mode;
+    const char *Want;
+  };
+  const Case Cases[] = {
+      // binary16 65 * 2^-24 is exact in (8,6).
+      {"0000000001000001", 5, 8, 6, camada::RM::ROUND_TO_EVEN,
+       "001101101000001"},
+      // binary16 2^-24 is far below (3,4)'s smallest subnormal.
+      {"0000000000000001", 5, 3, 4, camada::RM::ROUND_TO_EVEN, "00000000"},
+      {"0000000000000001", 5, 3, 4, camada::RM::ROUND_TO_PLUS_INF, "00000001"},
+      // (5,16)'s smallest subnormal has 16 leading zeros, which set the top
+      // bit of the 5-bit count; sign-extending it gave 4.0.
+      {"0000000000000000000001", 5, 3, 4, camada::RM::ROUND_TO_EVEN,
+       "00000000"},
+      {"0000000000000000000001", 5, 3, 4, camada::RM::ROUND_TO_PLUS_INF,
+       "00000001"},
+      // binary32's smallest subnormal is far below (5,15)'s.
+      {"00000000000000000000000000000001", 8, 5, 15, camada::RM::ROUND_TO_EVEN,
+       "000000000000000000000"},
+  };
+  for (const Case &C : Cases) {
+    solver->reset();
+    auto got = solver->mkFPToFP(solver->mkFPFromBin(C.From, C.FromE, Enc),
+                                solver->mkFPSort(C.ToE, C.ToS, Enc),
+                                solver->mkRM(C.Mode, Enc));
+    INFO(C.From << " to (" << C.ToE << "," << C.ToS << ") mode "
+                << static_cast<int>(C.Mode));
+    solver->addConstraint(solver->mkNot(solver->mkEqual(
+        solver->mkIEEEFPToBV(got), solver->mkBVFromBin(C.Want))));
+    REQUIRE(solver->check() == camada::CheckResult::UNSAT);
+  }
+}
+
+// An undefined fp.to_sbv / fp.to_ubv result is unspecified but a function of
+// the operand. The BV encoding used one fresh symbol per target width, which
+// forced every undefined conversion in a formula to agree.
+inline void
+fp_to_bv_unspecified_is_per_operand(const camada::SMTSolverRef &solver) {
+  const camada::FPEncoding Enc = camada::FPEncoding::BV;
+  const auto fp = [&](const char *Bits) {
+    return solver->mkFPFromBin(Bits, 5, Enc);
+  };
+  const char *QNaN = "0111111000000000", *PNaN = "0111111000000001",
+             *PInf = "0111110000000000", *Big1 = "0110001111010000",     // 1000
+                                             *Big2 = "0110011111010000"; // 2000
+  for (bool Signed : {true, false}) {
+    const auto cvt = [&](const char *Bits) {
+      return Signed ? solver->mkFPToSBV(fp(Bits), 8)
+                    : solver->mkFPToUBV(fp(Bits), 8);
+    };
+    INFO((Signed ? "fp.to_sbv" : "fp.to_ubv"));
+    // Different undefined operands may give different results.
+    solver->reset();
+    solver->addConstraint(solver->mkNot(solver->mkEqual(cvt(QNaN), cvt(PInf))));
+    REQUIRE(solver->check() == camada::CheckResult::SAT);
+    solver->reset();
+    solver->addConstraint(solver->mkNot(solver->mkEqual(cvt(Big1), cvt(Big2))));
+    REQUIRE(solver->check() == camada::CheckResult::SAT);
+    // SMT-LIB has one NaN, so NaN payloads do not split the result.
+    solver->reset();
+    solver->addConstraint(solver->mkNot(solver->mkEqual(cvt(QNaN), cvt(PNaN))));
+    REQUIRE(solver->check() == camada::CheckResult::UNSAT);
+  }
+}
+
+// Formats whose exponent is wider than the significand. addCore padded its
+// shift amount with 2*(sbits+3) - ebits zero bits and the rounder with
+// 2*(sbits+4) - (ebits+2), so (12,2) built a zero-width sort and 16-bit
+// exponents wrapped to a huge width; every rounded operation aborted.
+inline void fp_wide_exponent_formats(const camada::SMTSolverRef &solver) {
+  const camada::FPEncoding Enc = camada::FPEncoding::BV;
+  using camada::SMTExprRef;
+  for (unsigned E : {12u, 16u, 32u}) {
+    // +-1.f * 2^k with a 2-bit fraction: biased exponent is bias + k.
+    const auto val = [&](unsigned K, const char *Frac) {
+      std::string Exp;
+      const unsigned long long Biased = (1ULL << (E - 1)) - 1 + K;
+      for (int I = E - 1; I >= 0; --I)
+        Exp += (Biased >> I) & 1 ? '1' : '0';
+      return std::string("0") + Exp + Frac;
+    };
+    const auto fp = [&](const std::string &B) {
+      return solver->mkFPFromBin(B, E, Enc);
+    };
+    const std::string One = val(0, "00"), Two = val(1, "00"),
+                      Three = val(1, "10"), Four = val(2, "00");
+    auto rm = [&] { return solver->mkRM(camada::RM::ROUND_TO_EVEN, Enc); };
+    const std::vector<std::pair<std::function<SMTExprRef()>, std::string>>
+        Cases = {
+            {[&] { return solver->mkFPAdd(fp(One), fp(Two), rm()); }, Three},
+            {[&] { return solver->mkFPSub(fp(Three), fp(One), rm()); }, Two},
+            {[&] { return solver->mkFPMul(fp(Two), fp(Two), rm()); }, Four},
+            {[&] { return solver->mkFPDiv(fp(Four), fp(Two), rm()); }, Two},
+            {[&] { return solver->mkFPSqrt(fp(Four), rm()); }, Two},
+            {[&] { return solver->mkFPFMA(fp(One), fp(Two), fp(One), rm()); },
+             Three},
+            {[&] { return solver->mkFPRem(fp(Three), fp(Two)); },
+             "1" + val(0, "00").substr(1)}, // 3 rem 2 = -1 (ties to even q=2)
+            {[&] {
+               return solver->mkUBVToFP(solver->mkBVFromDec(3, 8),
+                                        solver->mkFPSort(E, 2, Enc), rm());
+             },
+             Three},
+        };
+    for (std::size_t I = 0; I < Cases.size(); ++I) {
+      solver->reset();
+      INFO("ebits " << E << " case " << I);
+      solver->addConstraint(
+          solver->mkNot(solver->mkEqual(solver->mkIEEEFPToBV(Cases[I].first()),
+                                        solver->mkBVFromBin(Cases[I].second))));
+      REQUIRE(solver->check() == camada::CheckResult::UNSAT);
+    }
+  }
+}
+
+// Edge cases that SymFPU fixed in 2026: 1-bit bit-vector conversions,
+// fp.to_fp that drops exactly one significand bit or grows the significand
+// while shrinking the exponent, and a subnormal square root in a format whose
+// significand is wide for its exponent. Native Z3 gets the last two cases
+// wrong (Z3Prover/z3#11379, closed as not planned), so the expected bits are
+// worked out by hand.
+inline void fp_conversion_edge_cases(const camada::SMTSolverRef &solver) {
+  const camada::FPEncoding Enc = camada::FPEncoding::BV;
+  using camada::RM;
+  using camada::SMTExprRef;
+  const auto fp = [&](const char *Bits, unsigned E) {
+    return solver->mkFPFromBin(Bits, E, Enc);
+  };
+  const auto rm = [&](RM M) { return solver->mkRM(M, Enc); };
+  const auto sort = [&](unsigned E, unsigned S) {
+    return solver->mkFPSort(E, S, Enc);
+  };
+  const auto bits = [&](const SMTExprRef &X) {
+    return solver->mkIEEEFPToBV(X);
+  };
+  const char *One16 = "0011110000000001";    // binary16 1 + 2^-10
+  const char *Max16 = "0111101111111111";    // binary16 65504
+  const char *Tiny16 = "0000000000000001";   // binary16 2^-24
+  const char *Tiny412 = "00000000000000001"; // (4,12) 2^-18
+  struct Case {
+    const char *What;
+    std::function<SMTExprRef()> Make;
+    const char *Want;
+  };
+  const Case Cases[] = {
+      {"sbv #b1 -> binary16",
+       [&] {
+         return bits(solver->mkSBVToFP(solver->mkBVFromBin("1"), sort(5, 10),
+                                       rm(RM::ROUND_TO_EVEN)));
+       },
+       "1011110000000000"},
+      {"sbv #b0 -> binary16",
+       [&] {
+         return bits(solver->mkSBVToFP(solver->mkBVFromBin("0"), sort(5, 10),
+                                       rm(RM::ROUND_TO_EVEN)));
+       },
+       "0000000000000000"},
+      {"ubv #b1 -> binary16",
+       [&] {
+         return bits(solver->mkUBVToFP(solver->mkBVFromBin("1"), sort(5, 10),
+                                       rm(RM::ROUND_TO_EVEN)));
+       },
+       "0011110000000000"},
+      {"to_ubv 1.0, width 1",
+       [&] { return solver->mkFPToUBV(fp("0011110000000000", 5), 1); }, "1"},
+      {"to_ubv 0.0, width 1",
+       [&] { return solver->mkFPToUBV(fp("0000000000000000", 5), 1); }, "0"},
+      // Dropping one bit leaves 1 + 2^-10 halfway between neighbours.
+      {"(5,10) -> (5,9) RNE",
+       [&] {
+         return bits(
+             solver->mkFPToFP(fp(One16, 5), sort(5, 9), rm(RM::ROUND_TO_EVEN)));
+       },
+       "001111000000000"},
+      {"(5,10) -> (5,9) RTP",
+       [&] {
+         return bits(solver->mkFPToFP(fp(One16, 5), sort(5, 9),
+                                      rm(RM::ROUND_TO_PLUS_INF)));
+       },
+       "001111000000001"},
+      // (4,12) tops out below 256 and bottoms out at 2^-18.
+      {"(5,10) -> (4,12) 65504 RNE",
+       [&] {
+         return bits(solver->mkFPToFP(fp(Max16, 5), sort(4, 12),
+                                      rm(RM::ROUND_TO_EVEN)));
+       },
+       "01111000000000000"},
+      {"(5,10) -> (4,12) 65504 RTZ",
+       [&] {
+         return bits(solver->mkFPToFP(fp(Max16, 5), sort(4, 12),
+                                      rm(RM::ROUND_TO_ZERO)));
+       },
+       "01110111111111111"},
+      {"(5,10) -> (4,12) 2^-24 RNE",
+       [&] {
+         return bits(solver->mkFPToFP(fp(Tiny16, 5), sort(4, 12),
+                                      rm(RM::ROUND_TO_EVEN)));
+       },
+       "00000000000000000"},
+      {"(5,10) -> (4,12) 2^-24 RTP",
+       [&] {
+         return bits(solver->mkFPToFP(fp(Tiny16, 5), sort(4, 12),
+                                      rm(RM::ROUND_TO_PLUS_INF)));
+       },
+       "00000000000000001"},
+      // sqrt(2^-18) = 2^-9, a subnormal of (4,12).
+      {"sqrt (4,12) 2^-18",
+       [&] {
+         return bits(solver->mkFPSqrt(fp(Tiny412, 4), rm(RM::ROUND_TO_EVEN)));
+       },
+       "00000001000000000"},
+      {"(4,12) 2^-18 -> (3,2) RNE",
+       [&] {
+         return bits(solver->mkFPToFP(fp(Tiny412, 4), sort(3, 2),
+                                      rm(RM::ROUND_TO_EVEN)));
+       },
+       "000000"},
+      {"(4,12) 2^-18 -> (3,2) RTP",
+       [&] {
+         return bits(solver->mkFPToFP(fp(Tiny412, 4), sort(3, 2),
+                                      rm(RM::ROUND_TO_PLUS_INF)));
+       },
+       "000001"},
+  };
+  for (const Case &C : Cases) {
+    solver->reset();
+    INFO(C.What);
+    solver->addConstraint(
+        solver->mkNot(solver->mkEqual(C.Make(), solver->mkBVFromBin(C.Want))));
+    REQUIRE(solver->check() == camada::CheckResult::UNSAT);
+  }
+}
+
+// A BV-encoded rounding mode is three bits wide, so without an axiom codes
+// 5 to 7 acted as a sixth mode: a symbol could differ from all five.
+inline void bv_rm_symbol_domain(const camada::SMTSolverRef &solver) {
+  const camada::FPEncoding Enc = camada::FPEncoding::BV;
+  auto notAnyMode = [&](const camada::SMTExprRef &R) {
+    camada::SMTExprRef None = solver->mkBool(true);
+    for (camada::RM Mode :
+         {camada::RM::ROUND_TO_EVEN, camada::RM::ROUND_TO_AWAY,
+          camada::RM::ROUND_TO_PLUS_INF, camada::RM::ROUND_TO_MINUS_INF,
+          camada::RM::ROUND_TO_ZERO})
+      None = solver->mkAnd(
+          None, solver->mkNot(solver->mkEqual(R, solver->mkRM(Mode, Enc))));
+    return None;
+  };
+
+  auto rm = solver->mkSymbol("rm", solver->mkRMSort(Enc));
+  solver->addConstraint(notAnyMode(rm));
+  REQUIRE(solver->check() == camada::CheckResult::UNSAT);
+
+  // The axiom outlives the scope the symbol was made in.
+  solver->reset();
+  solver->push();
+  auto scoped = solver->mkSymbol("scoped", solver->mkRMSort(Enc));
+  solver->pop();
+  solver->addConstraint(notAnyMode(scoped));
+  REQUIRE(solver->check() == camada::CheckResult::UNSAT);
+}
+
 inline void fp_nan_payload_propagation(const camada::SMTSolverRef &solver) {
   // IEEE-754 recommends returning one of the input NaNs rather than a
   // fresh one (6.2), and requires the result be quiet (6.2.3). Every
@@ -1263,7 +1722,7 @@ inline void fp_nan_payload_propagation(const camada::SMTSolverRef &solver) {
   }
 
   // An invalid operation on non-NaN operands still builds a fresh NaN:
-  // there is no input payload to carry.
+  // there is no input payload to carry. IEEE-754 7.2 makes it quiet.
   solver->reset();
   {
     auto rm = solver->mkRM(camada::RM::ROUND_TO_EVEN, Enc);
@@ -1274,7 +1733,6 @@ inline void fp_nan_payload_propagation(const camada::SMTSolverRef &solver) {
     REQUIRE(solver->check() == camada::CheckResult::SAT);
     auto v = solver->getBVInBin(rb);
     REQUIRE(v);
-    REQUIRE(v.value() != QA);
-    REQUIRE(solver->check() == camada::CheckResult::SAT);
+    REQUIRE(v.value() == "01111111110000000000000000000000");
   }
 }

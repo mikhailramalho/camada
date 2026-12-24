@@ -1,3 +1,5 @@
+#pragma once
+
 // Helpers for the SMT-LIB pipeline tests, parameterized by the child-solver
 // command. Each <solver>.test.cpp uses these helpers to spin up an
 // SMTLIBSolver wired to that backend's child binary, then drives it through
@@ -33,6 +35,7 @@
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace camada_smtlib_pipeline {
@@ -139,7 +142,9 @@ inline std::vector<std::string> mathsatCommand() {
 // works with any fixture helper that takes `const camada::SMTSolverRef &`.
 inline camada::SMTSolverRef
 makeSMTLIBSolver(const std::vector<std::string> &Argv) {
-  return camada::createSMTLIBSolver(Argv);
+  auto Solver = camada::createSMTLIBSolver(Argv);
+  REQUIRE(Solver);
+  return std::move(Solver.value());
 }
 
 // Same, but the SMTLIBSolver lowers tuples in Camada (per-field BV/Bool
@@ -150,7 +155,9 @@ inline camada::SMTSolverRef
 makeSMTLIBSolverCamadaTuples(const std::vector<std::string> &Argv) {
   camada::SolverConfig Cfg;
   Cfg.Tuples = camada::TupleEncoding::Camada;
-  return camada::createSMTLIBSolver(Argv, Cfg);
+  auto Solver = camada::createSMTLIBSolver(Argv, Cfg);
+  REQUIRE(Solver);
+  return std::move(Solver.value());
 }
 
 // Same, but arrays use the Ackermann encoding: the wire carries no array
@@ -160,7 +167,9 @@ inline camada::SMTSolverRef
 makeSMTLIBSolverAckermannArrays(const std::vector<std::string> &Argv) {
   camada::SolverConfig Cfg;
   Cfg.Arrays = camada::ArrayEncoding::Ackermann;
-  return camada::createSMTLIBSolver(Argv, Cfg);
+  auto Solver = camada::createSMTLIBSolver(Argv, Cfg);
+  REQUIRE(Solver);
+  return std::move(Solver.value());
 }
 
 // Skip the test if the binary isn't reachable.
@@ -193,10 +202,52 @@ inline std::string readFile(const std::string &Path) {
   return Ss.str();
 }
 
+// An environment failure at construction is reported, not aborted: the
+// factory returns SMTResult, and a script path that cannot be opened is the
+// one such failure reachable without exhausting the host's descriptors.
+inline void
+runSMTLIBFactoryReportsSetupFailure(const std::vector<std::string> &Argv) {
+  auto Created = camada::createSMTLIBSolver(Argv, "/nonexistent-dir/o.smt2");
+  REQUIRE_FALSE(Created);
+  REQUIRE(Created.error().Code == camada::SMTErrorCode::BackendError);
+  REQUIRE(Created.error().Message.find("output file") != std::string::npos);
+}
+
+// A child that starts but then refuses to negotiate is a backend failure,
+// not caller error, so it is reported rather than fatal. The rejection is
+// written in the two-line shape stp uses (diagnostic then a stray ack), the
+// one the preamble's resync path expects; a single-line rejection leaves
+// camada waiting on a reply the child never sends, which is issue #167's
+// territory rather than this contract's. Before the failure model was
+// enforced this aborted the process. See #154.
+inline void runSMTLIBPreambleRejectionReported() {
+  std::string Path = makeTempPath() + ".sh";
+  {
+    std::ofstream Out(Path);
+    REQUIRE(Out.good());
+    Out << "#!/bin/sh\n"
+           "while IFS= read -r line; do\n"
+           "  case \"$line\" in\n"
+           "    *set-logic*) echo '(error \"no\")'; echo success ;;\n"
+           "    *)           echo success ;;\n"
+           "  esac\n"
+           "done\n";
+  }
+  REQUIRE(::chmod(Path.c_str(), 0700) == 0);
+
+  auto Created = camada::createSMTLIBSolver({Path});
+  REQUIRE_FALSE(Created);
+  REQUIRE(Created.error().Code == camada::SMTErrorCode::BackendError);
+  REQUIRE(Created.error().Message.find("set-logic") != std::string::npos);
+  ::unlink(Path.c_str());
+}
+
 // The createSMTLIBSolver(Argv) public factory must produce a solver that can
 // drive a trivial round-trip through the child.
 inline void runSMTLIBPublicFactory(const std::vector<std::string> &Argv) {
-  auto Solver = camada::createSMTLIBSolver(Argv);
+  auto Created = camada::createSMTLIBSolver(Argv);
+  REQUIRE(Created);
+  const camada::SMTSolverRef &Solver = Created.value();
   auto BV8 = Solver->mkBVSort(8);
   auto X = Solver->mkSymbol("x", BV8);
   Solver->addConstraint(Solver->mkEqual(X, Solver->mkBVFromDec(1, BV8)));
@@ -208,7 +259,9 @@ inline void runSMTLIBPublicFactory(const std::vector<std::string> &Argv) {
 inline void runSMTLIBDualEmitter(const std::vector<std::string> &Argv) {
   std::string Path = makeTempPath();
   {
-    auto Solver = camada::createSMTLIBSolver(Argv, Path);
+    auto Created = camada::createSMTLIBSolver(Argv, Path);
+    REQUIRE(Created);
+    const camada::SMTSolverRef &Solver = Created.value();
     auto BV8 = Solver->mkBVSort(8);
     auto X = Solver->mkSymbol("x", BV8);
     Solver->addConstraint(Solver->mkEqual(X, Solver->mkBVFromDec(3, BV8)));

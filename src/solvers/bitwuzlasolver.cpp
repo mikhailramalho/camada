@@ -28,7 +28,6 @@
 
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
 #include <limits>
 #include <utility>
 #include <vector>
@@ -111,18 +110,12 @@ bool BitwExpr::equal_to(SMTExpr const &Other) const {
   return Expr == static_cast<const BitwExpr &>(Other).Expr;
 }
 
-void BitwExpr::dump() const {
-  std::string Out;
-  dump(Out);
-  std::fprintf(stderr, "%s", Out.c_str());
-}
-
 void BitwExpr::dump(std::string &Out) const {
   Out = bitwuzla_term_to_string(Expr);
 }
 
 BitwuzlaSolver::BitwuzlaSolver(const SolverConfig &Config)
-    : SMTSolverImpl(Config) {
+    : SMTSolverImpl(Config, SMTBackendKind::Bitwuzla) {
   initializeContext();
   initializeCommonSingletons();
 }
@@ -141,7 +134,12 @@ void BitwuzlaSolver::initializeContext() {
   // construction) and the default context stays fast.
   if (produceUnsatAssumptions())
     bitwuzla_set_option(Options, BITWUZLA_OPT_PRODUCE_UNSAT_ASSUMPTIONS, 1);
+  configureOptions(Options);
   bitwuzla_set_abort_callback(bitwuzlaErrorHandler);
+  newInstance();
+}
+
+void BitwuzlaSolver::newInstance() {
   Context = bitwuzla_new(TermManager, Options);
   bitwuzla_set_termination_callback(Context, bitwuzlaTerminationCallback,
                                     &CheckDeadline);
@@ -159,6 +157,14 @@ void BitwuzlaSolver::destroyContext() {
     bitwuzla_term_manager_delete(TermManager);
     TermManager = nullptr;
   }
+}
+
+// Terms and sorts belong to the term manager, so a new instance over the same
+// manager and options keeps every handle valid. Expressions made before keep
+// the old instance in their Context field, which nothing reads.
+void BitwuzlaSolver::renewImpl() {
+  bitwuzla_delete(Context);
+  newInstance();
 }
 
 void BitwuzlaSolver::addConstraintImpl(const SMTExprRef &Exp) {
@@ -787,31 +793,38 @@ SMTExprRef BitwuzlaSolver::mkApplyImpl(const SMTExprRef &Function,
                        ApplyArgs.data()));
 }
 
+// Bitwuzla's model is partial: for a term over a quantifier it never
+// registered (built but not asserted), get_value returns the term itself.
+// The value getters abort on that, so report it as an error instead.
+static SMTResult<BitwuzlaTerm> modelValue(Bitwuzla *Context,
+                                          const SMTExprRef &Exp) {
+  BitwuzlaTerm Value =
+      bitwuzla_get_value(Context, toSolverExpr<BitwExpr>(*Exp).Expr);
+  if (!bitwuzla_term_is_value(Value))
+    return SMTError{SMTErrorCode::InvalidModelValue, SMTBackendKind::Bitwuzla,
+                    "Bitwuzla has no model value for this term"};
+  return Value;
+}
+
 SMTResult<bool> BitwuzlaSolver::getBoolImpl(const SMTExprRef &Exp) {
-  const char *result = bitwuzla_term_to_string(
-      bitwuzla_get_value(Context, toSolverExpr<BitwExpr>(*Exp).Expr));
-
-  bitwuzlaCheck(result != nullptr,
-                "Bitwuzla returned null boolean value string");
-  if (!strcmp(result, "true"))
-    return true;
-  if (!strcmp(result, "false"))
-    return false;
-
-  return SMTError{SMTErrorCode::InvalidModelValue, SMTBackendKind::Bitwuzla,
-                  "Bool model value is neither true nor false"};
+  SMTResult<BitwuzlaTerm> Value = modelValue(Context, Exp);
+  if (!Value)
+    return Value.error();
+  return bitwuzla_term_value_get_bool(Value.value());
 }
 
 SMTResult<std::string> BitwuzlaSolver::getBVInBinImpl(const SMTExprRef &Exp) {
-  const char *result = bitwuzla_term_value_get_str(
-      bitwuzla_get_value(Context, toSolverExpr<BitwExpr>(*Exp).Expr));
-  return result ? std::string(result) : std::string();
+  SMTResult<BitwuzlaTerm> Value = modelValue(Context, Exp);
+  if (!Value)
+    return Value.error();
+  return std::string(bitwuzla_term_value_get_str(Value.value()));
 }
 
 SMTResult<std::string> BitwuzlaSolver::getFPInBinImpl(const SMTExprRef &Exp) {
-  const char *result = bitwuzla_term_value_get_str_fmt(
-      bitwuzla_get_value(Context, toSolverExpr<BitwExpr>(*Exp).Expr), 2);
-  return result ? std::string(result) : std::string();
+  SMTResult<BitwuzlaTerm> Value = modelValue(Context, Exp);
+  if (!Value)
+    return Value.error();
+  return std::string(bitwuzla_term_value_get_str_fmt(Value.value(), 2));
 }
 
 SMTResult<SMTExprRef>
@@ -844,14 +857,18 @@ BitwuzlaSolver::getArrayValuesImpl(const SMTExprRef &Array) {
                                 wrap(Children[2], ElemSort));
     Val = Children[0];
   }
-  if (bitwuzla_term_get_kind(Val) == BITWUZLA_KIND_CONST_ARRAY) {
-    size_t Size = 0;
-    BitwuzlaTerm *Children = bitwuzla_term_get_children(Val, &Size);
-    if (Size != 1)
-      return SMTError{SMTErrorCode::BackendError, SMTBackendKind::Bitwuzla,
-                      "Malformed constant array in model"};
-    Result.Base = wrap(Children[0], ElemSort);
-  }
+  // Bitwuzla builds every array value as stores over a constant array. Any
+  // other base means get_value returned the term itself, which it does for a
+  // term over a quantifier it never registered (built but not asserted).
+  if (bitwuzla_term_get_kind(Val) != BITWUZLA_KIND_CONST_ARRAY)
+    return SMTError{SMTErrorCode::InvalidModelValue, SMTBackendKind::Bitwuzla,
+                    "Bitwuzla has no model value for this term"};
+  size_t Size = 0;
+  BitwuzlaTerm *Children = bitwuzla_term_get_children(Val, &Size);
+  if (Size != 1)
+    return SMTError{SMTErrorCode::BackendError, SMTBackendKind::Bitwuzla,
+                    "Malformed constant array in model"};
+  Result.Base = wrap(Children[0], ElemSort);
   return Result;
 }
 
@@ -956,9 +973,13 @@ SMTExprRef BitwuzlaSolver::mkSymbolImpl(const std::string &Name,
                         Name.c_str()));
 }
 
-SMTExprRef BitwuzlaSolver::mkArrayConstImpl(const SMTSortRef &,
-                                            const SMTExprRef &) {
-  fatalError("Bitwuzla constant arrays are lowered lazily by the common layer");
+SMTExprRef BitwuzlaSolver::mkArrayConstImpl(const SMTSortRef &IndexSort,
+                                            const SMTExprRef &InitValue) {
+  const SMTSortRef &Sort = mkArraySort(IndexSort, InitValue->Sort);
+  return makeExprRef<BitwExpr>(
+      SMTExprKind::ArrayConst, Context, Sort,
+      bitwuzla_mk_const_array(TermManager, toSolverSort<BitwSort>(*Sort).Sort,
+                              toSolverExpr<BitwExpr>(*InitValue).Expr));
 }
 
 SMTExprRef BitwuzlaSolver::mkForallImpl(const std::vector<SMTExprRef> &Vars,
@@ -1024,9 +1045,13 @@ SMTExprRef BitwuzlaSolver::mkBVToIEEEFPImpl(const SMTExprRef &Exp,
 }
 
 SMTExprRef BitwuzlaSolver::mkIEEEFPToBVImpl(const SMTExprRef &Exp) {
-  // No native fp->bv primitive: emulate it as an uninterpreted function
-  // so equal FP values report equal bits (see mkIEEEFPToBVViaUF).
-  return mkIEEEFPToBVViaUF(Exp);
+  // FP_TO_IEEE_BV comes from
+  // scripts/cmake/patches/bitwuzla-fp-to-ieee-bv.patch; upstream Bitwuzla has
+  // no fp->bv primitive (bitwuzla/bitwuzla#227).
+  return makeExprRef<BitwExpr>(
+      SMTExprKind::IEEEFPToBV, Context, mkBVSort(Exp->getWidth()),
+      bitwuzla_mk_term1(TermManager, BITWUZLA_KIND_FP_TO_IEEE_BV,
+                        toSolverExpr<BitwExpr>(*Exp).Expr));
 }
 
 void BitwuzlaSolver::armCheckDeadline() {
@@ -1070,10 +1095,10 @@ SMTResult<std::vector<SMTExprRef>> BitwuzlaSolver::getUnsatAssumptionsImpl() {
   // Guard: querying bitwuzla for a core it was not configured to produce
   // trips its abort handler rather than returning an error.
   if (!produceUnsatAssumptions())
-    return SMTError{SMTErrorCode::UnsupportedOperation,
-                    SMTBackendKind::Bitwuzla,
-                    "Unsat-assumption production is off; construct with "
-                    "SolverConfig::UseUnsatAssumptions to extract cores"};
+    return unsupportedError(
+        SMTBackendKind::Bitwuzla,
+        "Unsat-assumption production is off; construct with "
+        "SolverConfig::UseUnsatAssumptions to extract cores");
   size_t size = 0;
   const BitwuzlaTerm *core = bitwuzla_get_unsat_assumptions(Context, &size);
   std::vector<SMTExprRef> Result;
@@ -1104,8 +1129,11 @@ std::string BitwuzlaSolver::getSolverNameAndVersion() const {
 }
 
 void BitwuzlaSolver::dumpImpl(std::string &Out) {
-  // Portable: use tmpfile() (C standard) as the FILE* sink for the C API,
-  // then read it back. Avoids POSIX-only open_memstream, which MSVC lacks.
+  // Bitwuzla's C API prints only to a FILE*. POSIX open_memstream keeps the
+  // dump in memory: glibc's tmpfile() always creates its file in /tmp,
+  // ignoring TMPDIR, so it fails wherever /tmp is read-only. MSVC has no
+  // open_memstream, so Windows reads the dump back from a tmpfile().
+#ifdef _WIN32
   FILE *Stream = std::tmpfile();
   bitwuzlaCheck(Stream != nullptr,
                 "Failed to open temp file for Bitwuzla dump");
@@ -1118,33 +1146,45 @@ void BitwuzlaSolver::dumpImpl(std::string &Out) {
   while ((N = std::fread(Buf, 1, sizeof(Buf), Stream)) > 0)
     Out.append(Buf, N);
   std::fclose(Stream);
+#else
+  char *Buf = nullptr;
+  size_t Len = 0;
+  FILE *Stream = open_memstream(&Buf, &Len);
+  bitwuzlaCheck(Stream != nullptr,
+                "Failed to open memory stream for Bitwuzla dump");
+  bitwuzla_print_formula(Context, "smt2", Stream, 2);
+  std::fclose(Stream); // sets Buf and Len
+  Out.assign(Buf, Len);
+  std::free(Buf);
+#endif
 }
 
 void BitwuzlaSolver::dumpModelImpl(std::string &Out) {
   Out.clear();
-  for (const auto &entry : SymbolExprCache) {
-    // The symbol cache also holds Camada-owned nodes (encoded tuples,
-    // tuple-array bundles, Ackermann arrays) that carry no bitwuzla term
-    // at all — casting one yields a garbage term and a SIGSEGV inside
-    // bitwuzla. Skip them: their backing per-field/per-read backend
-    // symbols are separate cache entries and print on their own.
-    const auto *BE = dynamic_cast<const BitwExpr *>(entry.second.get());
-    if (BE == nullptr)
-      continue;
-    const BitwuzlaTerm term = BE->Expr;
-    // A term without a symbol has nothing to name in a define-fun (and
-    // appending a null char* to std::string is undefined behavior).
-    const char *Symbol = bitwuzla_term_get_symbol(term);
-    if (Symbol == nullptr)
-      continue;
-    Out += "(define-fun ";
-    Out += Symbol;
-    Out += " () ";
-    Out += bitwuzla_sort_to_string(bitwuzla_term_get_sort(term));
-    Out += " ";
-    Out += bitwuzla_term_to_string(bitwuzla_get_value(Context, term));
-    Out += ")\n";
-  }
+  for (const auto &[Name, Entries] : SymbolExprCache)
+    for (const auto &Entry : Entries) {
+      // The symbol cache also holds Camada-owned nodes (encoded tuples,
+      // tuple-array bundles, Ackermann arrays) that carry no bitwuzla term
+      // at all — casting one yields a garbage term and a SIGSEGV inside
+      // bitwuzla. Skip them: their backing per-field/per-read backend
+      // symbols are separate cache entries and print on their own.
+      const auto *BE = dynamic_cast<const BitwExpr *>(Entry.Exp.get());
+      if (BE == nullptr)
+        continue;
+      const BitwuzlaTerm term = BE->Expr;
+      // A term without a symbol has nothing to name in a define-fun (and
+      // appending a null char* to std::string is undefined behavior).
+      const char *Symbol = bitwuzla_term_get_symbol(term);
+      if (Symbol == nullptr)
+        continue;
+      Out += "(define-fun ";
+      Out += Symbol;
+      Out += " () ";
+      Out += bitwuzla_sort_to_string(bitwuzla_term_get_sort(term));
+      Out += " ";
+      Out += bitwuzla_term_to_string(bitwuzla_get_value(Context, term));
+      Out += ")\n";
+    }
 }
 
 } // namespace camada

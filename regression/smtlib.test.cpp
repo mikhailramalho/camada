@@ -24,25 +24,22 @@
 // Build a tiny formula, emit the SMT-LIB script to a temp file, and assert
 // the file content matches a string literal. No external solver required.
 //
-// The interactive child-process pipeline tests live alongside each native
-// backend's regression file (z3.test.cpp etc.). They share the scenario
-// helpers in smtlib_pipeline.test.h, which lets one CTest entry per
-// (test × solver) report pass/fail without per-test SKIP noise.
+// The interactive child-process pipeline matrix is at the bottom of this file
+// (see smtlib_matrix.test.h).
 
 #include <catch2/catch_test_macros.hpp>
 
-#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <sstream>
 #include <string>
 #include <sys/stat.h>
-#include <sys/wait.h>
 #include <unistd.h>
 
 #include "camada.h"
 #include "solvers/smtlibsolver.h"
+#include "tests.h"
 
 namespace {
 
@@ -379,6 +376,7 @@ TEST_CASE("SMTLIB feature capabilities", "[SMTLIB]") {
   std::string Path = makeTempPath();
   auto solver = std::make_unique<camada::SMTLIBSolver>(Path);
   using camada::SolverFeature;
+  REQUIRE(solver->getSolverKind() == camada::SolverKind::SMTLIB);
   REQUIRE(solver->supports(SolverFeature::IntRealArithmetic));
   REQUIRE(solver->supports(SolverFeature::Quantifiers));
   REQUIRE(solver->supports(SolverFeature::UninterpretedFunctions));
@@ -391,6 +389,7 @@ TEST_CASE("SMTLIB feature capabilities", "[SMTLIB]") {
   REQUIRE_FALSE(solver->supports(SolverFeature::UnsatAssumptions));
   REQUIRE_FALSE(solver->supports(SolverFeature::Timeouts));
   REQUIRE_FALSE(solver->supports(SolverFeature::ArrayModels));
+  REQUIRE_FALSE(solver->supports(SolverFeature::Renew));
 
   // Camada tuple lowering does not touch the native-tuples bit: that
   // reports the backend capability, and tupleMode() reports the request.
@@ -430,21 +429,6 @@ std::vector<std::string> z3ModelArgv() {
     return {CAMADA_TEST_Z3_BIN, "-in"};
 #endif
   return {};
-}
-
-// Fork-and-expect-abort, local copy of the tests.h helper (this file does
-// not include the shared fixture headers).
-template <typename Fn> void requireAborts(Fn &&Body) {
-  ::pid_t Pid = ::fork();
-  REQUIRE(Pid >= 0);
-  if (Pid == 0) {
-    Body();
-    std::_Exit(0);
-  }
-  int Status = 0;
-  REQUIRE(::waitpid(Pid, &Status, 0) == Pid);
-  REQUIRE(WIFSIGNALED(Status));
-  REQUIRE(WTERMSIG(Status) == SIGABRT);
 }
 
 } // namespace
@@ -514,7 +498,7 @@ TEST_CASE("SMTLIB one-shot sat with model solver", "[SMTLIB][oneshot]") {
   REQUIRE(Val.value() == 5);
 
   // Single-query restriction: a second check aborts.
-  requireAborts([&]() { (void)solver->check(); });
+  require_abort([&]() { (void)solver->check(); });
 
   solver.reset();
   std::remove(Formula.c_str());
@@ -727,7 +711,7 @@ TEST_CASE("SMTLIB one-shot assumption checks and mid-negotiation death",
     REQUIRE(Written.find("(check-sat)") != std::string::npos);
     REQUIRE(Written.find("(push 1)") != std::string::npos);
     // The single-query restriction holds through this entry point too.
-    requireAborts([&]() { (void)solver->check(); });
+    require_abort([&]() { (void)solver->check(); });
     solver.reset();
     std::remove(Formula.c_str());
     std::remove(Script.c_str());
@@ -854,10 +838,93 @@ TEST_CASE("SMTLIB caller-chosen logic against a child", "[SMTLIB][logic]") {
             std::string::npos);
     std::remove(Path.c_str());
   }
-  // A rejected explicit logic is a fatal error, not a silent downgrade.
-  requireAborts([&]() {
-    auto solver = std::make_unique<camada::SMTLIBSolver>(
-        camada::SMTLIBProcessTag{}, ModelArgv, withLogic("NOT_A_LOGIC"));
-    (void)solver->check();
-  });
+  // A rejected explicit logic is reported, not a silent downgrade and no
+  // longer fatal: a child that starts but refuses the caller's logic is a
+  // backend failure under the failure model in camada.h, so it surfaces
+  // through setupError() -- which is what createSMTLIBSolver() turns into
+  // the factory's SMTError. Direct construction leaves the solver
+  // half-built, the same shape an unopenable tee path already had.
+  {
+    camada::SMTLIBSolver solver(camada::SMTLIBProcessTag{}, ModelArgv,
+                                withLogic("NOT_A_LOGIC"));
+    const std::string Error = solver.setupError();
+    REQUIRE_FALSE(Error.empty());
+    REQUIRE(Error.find("NOT_A_LOGIC") != std::string::npos);
+  }
+  // A solver half-built on an unopenable output path still has the common
+  // literals, so a common-layer fallback that reads them (bvredor reads the
+  // 1-bit one and zero) builds its term like on any other solver.
+  {
+    camada::SMTLIBSolver solver("/nonexistent-camada-dir/out.smt2");
+    REQUIRE_FALSE(solver.setupError().empty());
+    auto x = solver.mkSymbol("x", solver.mkBVSort(8));
+    REQUIRE(solver.mkBVRedOr(x)->getWidth() == 1);
+  }
+  // ... and through the factory it is an SMTError rather than an abort.
+  {
+    auto Created =
+        camada::createSMTLIBSolver(ModelArgv, withLogic("NOT_A_LOGIC"));
+    REQUIRE_FALSE(Created);
+    REQUIRE(Created.error().Code == camada::SMTErrorCode::BackendError);
+    REQUIRE(Created.error().Message.find("NOT_A_LOGIC") != std::string::npos);
+  }
+}
+
+// ============================================================================
+// The (fixture x child) pipeline matrix. Lives here, not in the native
+// backend files: a pipe test needs only the child binary on disk, not the
+// native backend compiled in. Capability holes are exclusions with reasons
+// in smtlib_matrix.test.h, never omissions.
+// ============================================================================
+#include "smtlib_matrix.test.h"
+
+// clang-format off
+CAMADA_SMTLIB_MATRIX("z3", "[Z3][SMTLIB][pipeline]", z3Command)
+CAMADA_SMTLIB_MATRIX("cvc5", "[CVC5][SMTLIB][pipeline]", cvc5Command)
+CAMADA_SMTLIB_MATRIX("bitwuzla", "[Bitwuzla][SMTLIB][pipeline]", bitwuzlaCommand)
+CAMADA_SMTLIB_MATRIX("mathsat", "[MathSAT][SMTLIB][pipeline]", mathsatCommand)
+CAMADA_SMTLIB_MATRIX("yices-smt2", "[YICES][SMTLIB][pipeline]", yicesSmt2Command)
+CAMADA_SMTLIB_MATRIX("stp", "[STP][SMTLIB][pipeline]", stpCommand)
+// clang-format on
+
+// Needs no solver binary: the child is a shell script that rejects
+// (set-logic), so it runs unconditionally rather than through the matrix.
+TEST_CASE("SMTLIB pipeline: preamble rejection is reported [z3]",
+          "[Z3][SMTLIB][pipeline]") {
+  camada_smtlib_pipeline::runSMTLIBPreambleRejectionReported();
+}
+
+// An environment failure at construction is reported, not aborted; one child
+// is enough since the failure fires before the child matters.
+TEST_CASE("SMTLIB pipeline: factory reports setup failure [z3]",
+          "[Z3][SMTLIB][pipeline]") {
+  CAMADA_SMTLIB_REQUIRE_BINARY(camada_smtlib_pipeline::z3Command(), "z3");
+  camada_smtlib_pipeline::runSMTLIBFactoryReportsSetupFailure(Cmd);
+}
+
+// Ackermann array encoding over the pipe: the wire carries no array
+// theory at all — only the read variables and their congruence axioms.
+TEST_CASE("SMTLIB pipeline: ack_array_tests [Ackermann] [z3]",
+          "[Z3][SMTLIB][pipeline]") {
+  CAMADA_SMTLIB_REQUIRE_BINARY(camada_smtlib_pipeline::z3Command(), "z3");
+  camada::SMTSolverRef solver =
+      camada_smtlib_pipeline::makeSMTLIBSolverAckermannArrays(Cmd);
+  ack_array_tests(solver);
+}
+
+// The Ackermann array encoding is aimed exactly at solvers like STP,
+// whose array support is its weakest theory: with it, the wire carries
+// no array sorts or select/store terms at all. checkSatAssuming inside
+// the fixture exercises the push/assert/check/pop fallback (the STP
+// child has no unsat-assumptions support), which replays the journaled
+// congruence axioms. Only the flat driver runs here: stp answers
+// `unsupported` to `:global-declarations true`, so fixtures that mint
+// read variables inside a (push) scope hit the documented
+// scoped-declaration limitation of such children.
+TEST_CASE("SMTLIB pipeline: ack_array_tests_flat [Ackermann] [stp]",
+          "[STP][SMTLIB][pipeline]") {
+  CAMADA_SMTLIB_REQUIRE_BINARY(camada_smtlib_pipeline::stpCommand(), "stp");
+  camada::SMTSolverRef solver =
+      camada_smtlib_pipeline::makeSMTLIBSolverAckermannArrays(Cmd);
+  ack_array_tests_flat(solver);
 }

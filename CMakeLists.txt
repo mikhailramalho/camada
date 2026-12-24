@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.24)
 
 set(CAMADA_VER_MAJOR 0)
-set(CAMADA_VER_MINOR 18)
+set(CAMADA_VER_MINOR 27)
 
 project(
   camada
@@ -43,8 +43,10 @@ macro(config_solver name version)
   option3vl(CAMADA_SOLVER_${upper_name}_ENABLE "Build Camada with ${name}")
 
   if(NOT CAMADA_SOLVER_${upper_name}_ENABLE STREQUAL "OFF")
-    # Try to find the solver and version
-    find_package(${name} ${version})
+    # Try to find the solver and version, always through our Find module: a
+    # parent's CMAKE_FIND_PACKAGE_PREFER_CONFIG would otherwise load the
+    # backend's own config package, which sets none of our variables.
+    find_package(${name} ${version} MODULE)
 
     # If the solver was found, enable it _IF_ the user did not explicitly
     # disable it
@@ -101,18 +103,26 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 set(CMAKE_C_EXTENSIONS OFF)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-# Adds custom modules
-set(CMAKE_MODULE_PATH ${CMAKE_MODULE_PATH} "${CMAKE_SOURCE_DIR}/scripts/cmake/")
+# Adds custom modules, ahead of the parent's: LLVM, for one, ships a
+# FindZ3.cmake that sets none of the variables ours does.
+list(PREPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/scripts/cmake/")
 include(CamadaDependencies)
 
-# Add option to build using sanitizers
-include(Sanitizers)
+# Settings below this guard write global or cache state the parent owns, so a
+# subproject leaves them to the parent.
+if(PROJECT_IS_TOP_LEVEL)
+  # Add option to build using sanitizers
+  include(Sanitizers)
 
-# Enable ccache if available
-include(OptimizationCCache)
+  # Enable ccache if available
+  include(OptimizationCCache)
 
-# Shared/Dynamic or Static library?
-option(BUILD_SHARED_LIBS "Build libraries as shared as opposed to static" ON)
+  # Shared/Dynamic or Static library?
+  option(BUILD_SHARED_LIBS "Build libraries as shared as opposed to static" ON)
+elseif(NOT DEFINED BUILD_SHARED_LIBS)
+  # The same default, in Camada's scope only.
+  set(BUILD_SHARED_LIBS ON)
+endif()
 
 # When building static, prefer static archives in find_library lookups so the
 # exported camada::camada link interface captures absolute paths to .a files
@@ -170,24 +180,21 @@ consumers must be built with the same value."
   ON)
 if(CAMADA_ENABLE_REGRESSION)
   include(CTest)
-  find_package(Catch2 3 QUIET)
+  # Catch2 exits 4 when every test in a run was skipped, and every matrix cell
+  # is its own run, so a gated or excluded cell is exactly that. Only the
+  # discovery module from 3.7.1 on maps that to a ctest skip; an older copy
+  # (Ubuntu ships 3.4.0) would report every skipped cell as a failure. Asking
+  # for the floor here lets a too-old system copy be passed over for the
+  # download below.
+  set(CAMADA_CATCH2_MIN_VERSION 3.7.1)
+  find_package(Catch2 ${CAMADA_CATCH2_MIN_VERSION} QUIET)
   if(NOT Catch2_FOUND AND NOT CAMADA_DOWNLOAD_DEPENDENCIES STREQUAL "OFF")
-    message(STATUS "Catch2 not found locally. Downloading it for regression.")
-    camada_include_cpm()
-    cpmaddpackage(
-      NAME
-      Catch2
-      GITHUB_REPOSITORY
-      catchorg/Catch2
-      VERSION
-      3.8.1
-      OPTIONS
-      "CATCH_INSTALL_DOCS OFF"
-      "CATCH_INSTALL_EXTRAS ON")
-    list(APPEND CMAKE_MODULE_PATH "${Catch2_SOURCE_DIR}/extras")
+    camada_setup_catch2()
+    find_package(Catch2 ${CAMADA_CATCH2_MIN_VERSION} REQUIRED PATHS
+                 "${CAMADA_DEPS_INSTALL_DIR}" NO_DEFAULT_PATH)
   endif()
   if(NOT TARGET Catch2::Catch2)
-    find_package(Catch2 3 REQUIRED)
+    find_package(Catch2 ${CAMADA_CATCH2_MIN_VERSION} REQUIRED)
   endif()
   enable_testing()
 endif()
@@ -205,7 +212,9 @@ add_install_rpath_support(
 
 # Set a default build type if none was specified
 set(default_build_type "RelWithDebInfo")
-if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+if(PROJECT_IS_TOP_LEVEL
+   AND NOT CMAKE_BUILD_TYPE
+   AND NOT CMAKE_CONFIGURATION_TYPES)
   message(
     STATUS "Setting build type to '${default_build_type}' as none was specified"
   )
@@ -224,11 +233,11 @@ set(RELEASE_MODE
     CACHE INTERNAL "Force release mode")
 
 # Find solvers
-config_solver(Bitwuzla 0.9.1)
+config_solver(Bitwuzla 0.10.0)
 config_solver(CVC5 1.0.8)
-config_solver(MathSAT 5.6.3)
+config_solver(MathSAT 5.6.20)
 config_solver(STP 2.4.0)
-config_solver(Yices 2.6.1)
+config_solver(Yices 2.8.0)
 config_solver(Z3 4.13.3)
 
 # The SMT-LIB pipeline backend drives an external SMT-LIB-speaking process via
@@ -289,7 +298,32 @@ if(CAMADA_SOLVER_SMTLIB_ENABLE)
 endif()
 
 configure_file("${CMAKE_CURRENT_SOURCE_DIR}/scripts/cmake/camadafeatures.in"
-               "${CMAKE_CURRENT_BINARY_DIR}/src/camadafeatures.h")
+               "${PROJECT_BINARY_DIR}/include/camada/camadafeatures.h")
+
+# An installed consumer gets the CAMADA_HAVE_* variables from
+# camadaConfig.cmake. Hand an in-tree parent the same: in its scope for
+# add_subdirectory and FetchContent_MakeAvailable, and through the redirect file
+# that find_package(camada) reads under FetchContent's OVERRIDE_FIND_PACKAGE.
+if(NOT PROJECT_IS_TOP_LEVEL)
+  set(_camada_have_vars)
+  foreach(
+    backend IN
+    ITEMS BITWUZLA
+          CVC5
+          MATHSAT
+          STP
+          YICES
+          Z3
+          SMTLIB)
+    set(CAMADA_HAVE_${backend}
+        ${CAMADA_HAVE_${backend}}
+        PARENT_SCOPE)
+    string(APPEND _camada_have_vars
+           "set(CAMADA_HAVE_${backend} ${CAMADA_HAVE_${backend}})\n")
+  endforeach()
+  file(WRITE "${CMAKE_FIND_PACKAGE_REDIRECTS_DIR}/camada-extra.cmake"
+       "${_camada_have_vars}")
+endif()
 
 # Define targets
 add_subdirectory(src)
@@ -319,8 +353,11 @@ if(CAMADA_ENABLE_REGRESSION)
   add_subdirectory(regression)
 endif()
 
-# Add targets related to doxygen documention generation
-add_subdirectory(doc)
+# Add targets related to doxygen documention generation. Not for a subproject:
+# the target is named plain `docs`, which a parent may define too.
+if(PROJECT_IS_TOP_LEVEL)
+  add_subdirectory(doc)
+endif()
 
 # Print Camada configuration
 if(NOT WIN32)

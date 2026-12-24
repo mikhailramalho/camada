@@ -1,5 +1,7 @@
+#pragma once
 
 #include "camada.h"
+#include "core/camadaimpl.h"
 
 #include <bitset>
 #include <catch2/catch_test_macros.hpp>
@@ -81,6 +83,36 @@ inline void implies_true_implies_false(const camada::SMTSolverRef &solver) {
   REQUIRE(solver->check() == camada::CheckResult::UNSAT);
 }
 
+// Clears a per-check wall-clock limit on the way out. The limit survives
+// reset() by design and RESETANDTEST only resets, so a fixture that leaves
+// one set leaks it into every fixture after it -- a REQUIRE failure would
+// then bury itself under unrelated UNKNOWNs.
+struct TimeoutGuard {
+  const camada::SMTSolverRef &S;
+  ~TimeoutGuard() { S->setTimeout(0); }
+};
+
+// Asserts that Prefix_p * Prefix_q is a 64-bit semiprime, with both factors
+// above one. The 128-bit extension rules out wrap-around shortcuts, so the
+// query is far beyond any small time budget on every backend -- the standard
+// way these fixtures force a deterministic UNKNOWN.
+inline camada::SMTExprRef
+assert_semiprime_factoring(const camada::SMTSolverRef &solver,
+                           const std::string &Prefix) {
+  auto p = solver->mkSymbol(Prefix + "_p", solver->mkBVSort(64));
+  auto q = solver->mkSymbol(Prefix + "_q", solver->mkBVSort(64));
+  constexpr uint64_t Semiprime = 4294967291ULL * 4294967279ULL;
+  auto prod =
+      solver->mkBVMul(solver->mkBVZeroExt(p, 64), solver->mkBVZeroExt(q, 64));
+  auto k = solver->mkBVZeroExt(
+      solver->mkBVFromDec(static_cast<int64_t>(Semiprime), 64), 64);
+  solver->addConstraint(solver->mkEqual(prod, k));
+  auto one = solver->mkBVFromDec(1, 64);
+  solver->addConstraint(solver->mkBVUgt(p, one));
+  solver->addConstraint(solver->mkBVUgt(q, one));
+  return p; // the caller may constrain a factor further
+}
+
 inline void unknown_reason_semantics(const camada::SMTSolverRef &solver) {
   // Nothing has answered UNKNOWN yet.
   REQUIRE(solver->reasonUnknown() == camada::UnknownReason::NotApplicable);
@@ -95,9 +127,29 @@ inline void unknown_reason_semantics(const camada::SMTSolverRef &solver) {
   solver->addConstraint(solver->mkEqual(x, solver->mkBVFromDec(4, 8)));
   REQUIRE(solver->check() == camada::CheckResult::UNSAT);
   REQUIRE(solver->reasonUnknown() == camada::UnknownReason::NotApplicable);
+
+  // A reason must not outlive the query it belonged to: reasonUnknown() is
+  // documented to report NotApplicable at any time other than right after
+  // an UNKNOWN check, but only reset() used to clear it, so a mutation
+  // after an UNKNOWN left a stale Timeout for a query that never ran.
+  solver->reset();
+  if (solver->setTimeout(150)) {
+    TimeoutGuard ClearTimeout{solver};
+    auto p = assert_semiprime_factoring(solver, "ur");
+    if (solver->check() == camada::CheckResult::UNKNOWN) {
+      REQUIRE(solver->reasonUnknown() != camada::UnknownReason::NotApplicable);
+      solver->addConstraint(solver->mkBVUgt(p, solver->mkBVFromDec(2, 64)));
+      REQUIRE(solver->reasonUnknown() == camada::UnknownReason::NotApplicable);
+    }
+  }
 }
 
 inline void solver_timeout_semantics(const camada::SMTSolverRef &solver) {
+  // Clear the limit however this fixture exits: it holds one across six
+  // REQUIREs, and Catch2 throws on failure, so without the guard a single
+  // failure here leaks 150ms into every fixture after it and buries itself
+  // under their spurious UNKNOWNs.
+  TimeoutGuard ClearTimeout{solver};
   if (!solver->setTimeout(150)) {
     // Backends without enforceable limits must report so and stay usable.
     solver->addConstraint(solver->mkBool(true));
@@ -116,17 +168,7 @@ inline void solver_timeout_semantics(const camada::SMTSolverRef &solver) {
   // resets also pin that the limit itself survives reset().
   auto assertSemiprimeFactoring = [&]() {
     solver->reset();
-    auto a = solver->mkSymbol("a", solver->mkBVSort(64));
-    auto b = solver->mkSymbol("b", solver->mkBVSort(64));
-    constexpr uint64_t Semiprime = 4294967291ULL * 4294967279ULL;
-    auto prod =
-        solver->mkBVMul(solver->mkBVZeroExt(a, 64), solver->mkBVZeroExt(b, 64));
-    auto k = solver->mkBVZeroExt(
-        solver->mkBVFromDec(static_cast<int64_t>(Semiprime), 64), 64);
-    solver->addConstraint(solver->mkEqual(prod, k));
-    auto one = solver->mkBVFromDec(1, 64);
-    solver->addConstraint(solver->mkBVUgt(a, one));
-    solver->addConstraint(solver->mkBVUgt(b, one));
+    (void)assert_semiprime_factoring(solver, "st");
   };
   assertSemiprimeFactoring();
   REQUIRE(solver->check() == camada::CheckResult::UNKNOWN);
@@ -384,6 +426,122 @@ inline void narrow_bv_decimal_model_value(const camada::SMTSolverRef &solver) {
   REQUIRE(bin3.value() == "111");
 }
 
+// Left-shift overflow against the mathematical rule, over every pair at width
+// 4: LHS * 2^RHS must fit the signed or unsigned range, and an amount of at
+// least the width overflows for any non-zero LHS.
+inline void bv_shl_overflow_semantics(const camada::SMTSolverRef &solver) {
+  constexpr unsigned W = 4;
+  auto bv = solver->mkBVSort(W);
+  camada::SMTExprRef All;
+  for (int64_t A = 0; A < (1 << W); ++A) {
+    for (int64_t B = 0; B < (1 << W); ++B) {
+      const int64_t Signed = A >= (1 << (W - 1)) ? A - (1 << W) : A;
+      bool SExpect, UExpect;
+      if (B >= int64_t(W)) {
+        SExpect = UExpect = A != 0;
+      } else {
+        const int64_t S = Signed * (int64_t(1) << B);
+        SExpect = S < -(1 << (W - 1)) || S > (1 << (W - 1)) - 1;
+        UExpect = A * (int64_t(1) << B) > (1 << W) - 1;
+      }
+      auto a = solver->mkBVFromDec(A, bv);
+      auto b = solver->mkBVFromDec(B, bv);
+      auto Both = solver->mkAnd(solver->mkEqual(solver->mkBVSShlOverflow(a, b),
+                                                solver->mkBool(SExpect)),
+                                solver->mkEqual(solver->mkBVUShlOverflow(a, b),
+                                                solver->mkBool(UExpect)));
+      All = All ? solver->mkAnd(All, Both) : Both;
+    }
+  }
+  solver->addConstraint(All);
+  REQUIRE(solver->check() == camada::CheckResult::SAT);
+
+  // The symbolic form agrees with the definition for every input.
+  solver->reset();
+  auto x = solver->mkSymbol("x", solver->mkBVSort(8));
+  auto n = solver->mkSymbol("n", solver->mkBVSort(8));
+  auto Lhs = solver->mkBVSShlOverflow(x, n);
+  auto Rhs = solver->mkNot(
+      solver->mkEqual(solver->mkBVAshr(solver->mkBVShl(x, n), n), x));
+  solver->addConstraint(solver->mkNot(solver->mkEqual(Lhs, Rhs)));
+  REQUIRE(solver->check() == camada::CheckResult::UNSAT);
+}
+
+// One name used with two sorts is two symbols. Backends keep a single sort
+// per name: STP merges same-named symbols, MathSAT and SMT-LIB redeclare and
+// abort, so the common layer has to keep the two apart.
+inline void symbol_name_reuse_across_sorts(const camada::SMTSolverRef &solver) {
+  auto x8 = solver->mkSymbol("x", solver->mkBVSort(8));
+  auto x16 = solver->mkSymbol("x", solver->mkBVSort(16));
+  auto xb = solver->mkSymbol("x", solver->mkBoolSort());
+  REQUIRE(x8.get() != x16.get());
+  solver->addConstraint(solver->mkEqual(x8, solver->mkBVFromDec(1, 8)));
+  solver->addConstraint(solver->mkEqual(x16, solver->mkBVFromDec(300, 16)));
+  solver->addConstraint(xb);
+  REQUIRE(solver->check() == camada::CheckResult::SAT);
+  auto Got8 = solver->getBV(x8);
+  auto Got16 = solver->getBV(x16);
+  auto GotB = solver->getBool(xb);
+  REQUIRE(Got8);
+  REQUIRE(Got16);
+  REQUIRE(GotB);
+  REQUIRE(Got8.value() == 1);
+  REQUIRE(Got16.value() == 300);
+  REQUIRE(GotB.value());
+  // Floating-point sorts are sorts like any other: two formats, and the same
+  // format in both encodings, under one name are separate symbols, and so is a
+  // bit-vector of the same width.
+  auto f16 =
+      solver->mkSymbol("x", solver->mkFPSort(5, 10, camada::FPEncoding::BV));
+  auto f32 = solver->mkSymbol("x", solver->mkFP32Sort(camada::FPEncoding::BV));
+  auto b32 = solver->mkSymbol("x", solver->mkBVSort(32));
+  solver->addConstraint(
+      solver->mkFPEqual(f32, solver->mkFP32(1.5f, camada::FPEncoding::BV)));
+  solver->addConstraint(solver->mkEqual(b32, solver->mkBVFromDec(7, 32)));
+  solver->addConstraint(solver->mkNot(solver->mkFPIsNaN(f16)));
+  REQUIRE(solver->check() == camada::CheckResult::SAT);
+  auto GotF32 = solver->getFP32(f32);
+  auto GotB32 = solver->getBV(b32);
+  REQUIRE(GotF32);
+  REQUIRE(GotB32);
+  REQUIRE(GotF32.value() == 1.5f);
+  REQUIRE(GotB32.value() == 7);
+  if (solver->supports(camada::SolverFeature::NativeFloatingPoint)) {
+    auto n32 =
+        solver->mkSymbol("x", solver->mkFP32Sort(camada::FPEncoding::Native));
+    solver->addConstraint(solver->mkFPEqual(
+        n32, solver->mkFP32(2.5f, camada::FPEncoding::Native)));
+    REQUIRE(solver->check() == camada::CheckResult::SAT);
+    auto GotN32 = solver->getFP32(n32);
+    REQUIRE(GotN32);
+    REQUIRE(GotN32.value() == 2.5f);
+    REQUIRE(solver->getFP32(f32).value() == 1.5f);
+  }
+  // The same name and sort is still the same symbol.
+  REQUIRE(solver->mkSymbol("x", solver->mkBVSort(16)).get() == x16.get());
+}
+
+// A negative decimal literal wider than 64 bits is sign-extended: the value
+// is a 64-bit integer, so the bits above 64 are copies of its sign. CVC5's
+// bit-vector constructor takes an unsigned value and once zero-extended them.
+inline void wide_negative_bv_decimal(const camada::SMTSolverRef &solver) {
+  for (unsigned Width : {65u, 100u, 128u}) {
+    solver->reset();
+    auto Sort = solver->mkBVSort(Width);
+    auto MinusOne = solver->mkBVFromDec(-1, Sort);
+    auto MinusTwo = solver->mkBVFromDec(-2, Sort);
+    INFO("width " << Width);
+    // The same value built from bits, so no model parsing is involved.
+    solver->addConstraint(solver->mkNot(solver->mkAnd(
+        solver->mkEqual(MinusOne,
+                        solver->mkBVFromBin(std::string(Width, '1'), Sort)),
+        solver->mkEqual(
+            MinusTwo,
+            solver->mkBVFromBin(std::string(Width - 1, '1') + "0", Sort)))));
+    REQUIRE(solver->check() == camada::CheckResult::UNSAT);
+  }
+}
+
 // Pin model parsing for bit-vector widths above 64. Solvers that emit BV
 // model values in the `(_ bv<n> <w>)` decimal form (mathsat is the canonical
 // example over the SMT-LIB pipe) need an arbitrary-precision decimal-to-
@@ -420,6 +578,33 @@ inline void incremental_push_pop(const camada::SMTSolverRef &solver) {
   auto x_res = solver->getBV(x);
   REQUIRE(x_res);
   REQUIRE(x_res.value() == 1);
+}
+
+// A frame opened on an UNSAT context must work and pop back cleanly (#244).
+inline void push_after_unsat(const camada::SMTSolverRef &solver) {
+  auto x = solver->mkSymbol("x", solver->mkBVSort(8));
+  auto isOne = solver->mkEqual(x, solver->mkBVFromDec(1, 8));
+  auto isTwo = solver->mkEqual(x, solver->mkBVFromDec(2, 8));
+
+  solver->addConstraint(isOne);
+  solver->push();
+  solver->addConstraint(isTwo);
+  REQUIRE(solver->check() == camada::CheckResult::UNSAT);
+  solver->push();
+  solver->addConstraint(isOne);
+  solver->push();
+  REQUIRE(solver->check() == camada::CheckResult::UNSAT);
+  solver->pop(2);
+  REQUIRE(solver->check() == camada::CheckResult::UNSAT);
+  solver->pop();
+  REQUIRE(solver->check() == camada::CheckResult::SAT);
+
+  // Unchecked: asserting false alone makes some backends UNSAT.
+  solver->push();
+  solver->addConstraint(solver->mkBool(false));
+  solver->push();
+  solver->pop(2);
+  REQUIRE(solver->check() == camada::CheckResult::SAT);
 }
 
 // Locks in the documented behavior that symbols are cached by (name, sort)
@@ -501,6 +686,21 @@ inline void quantifier_semantics(const camada::SMTSolverRef &solver) {
   x = solver->mkSymbol("x", solver->mkBVSort(4));
   three = solver->mkBVFromDec(3, 4);
   solver->addConstraint(solver->mkForall({x}, solver->mkEqual(x, three)));
+  REQUIRE(solver->check() == camada::CheckResult::UNSAT);
+
+  // A bound BV rounding mode ranges over the five modes only, not over
+  // all eight codes its three bits hold.
+  solver->reset();
+  const camada::FPEncoding Enc = camada::FPEncoding::BV;
+  auto rm = solver->mkSymbol("rm", solver->mkRMSort(Enc));
+  auto none = solver->mkBool(true);
+  for (camada::RM Mode :
+       {camada::RM::ROUND_TO_EVEN, camada::RM::ROUND_TO_AWAY,
+        camada::RM::ROUND_TO_PLUS_INF, camada::RM::ROUND_TO_MINUS_INF,
+        camada::RM::ROUND_TO_ZERO})
+    none = solver->mkAnd(
+        none, solver->mkNot(solver->mkEqual(rm, solver->mkRM(Mode, Enc))));
+  solver->addConstraint(solver->mkExists({rm}, none));
   REQUIRE(solver->check() == camada::CheckResult::UNSAT);
 }
 
@@ -654,6 +854,133 @@ inline void bv_typed_getter_domain(const camada::SMTSolverRef &solver) {
     REQUIRE(bits);
     REQUIRE(bits.value() == std::string(72, '1'));
   }
+}
+
+// Every model getter is documented to return an SMTError, not abort, when
+// no model is available. Before this was enforced in the common layer each
+// backend failed its own way -- Z3 and cvc5 threw uncaught exceptions,
+// Bitwuzla and MathSAT died, and STP fabricated an all-zeroes value, the
+// worst outcome because the caller cannot tell it from a real answer.
+inline void model_getters_require_a_model(const camada::SMTSolverRef &solver) {
+  const auto requireNoModel = [&](const camada::SMTExprRef &E) {
+    auto Bits = solver->getBVInBin(E);
+    REQUIRE_FALSE(Bits);
+    REQUIRE(Bits.error().Code == camada::SMTErrorCode::InvalidUsage);
+  };
+
+  auto x = solver->mkSymbol("nomodel_x", solver->mkBVSort(8));
+  solver->addConstraint(solver->mkEqual(x, solver->mkBVFromDec(5, 8)));
+
+  // No check has run yet. Every getter is gated, not just getBVInBin, so
+  // sweep the sorts this fixture can build on every backend: a getter
+  // added later without a guard fails here.
+  requireNoModel(x);
+  {
+    const auto requireCode = [](const auto &Result) {
+      REQUIRE_FALSE(Result);
+      REQUIRE(Result.error().Code == camada::SMTErrorCode::InvalidUsage);
+    };
+    requireCode(solver->getBV(x));
+    requireCode(solver->getBVUnsigned(x));
+    requireCode(
+        solver->getBool(solver->mkSymbol("nomodel_b", solver->mkBoolSort())));
+    auto arr = solver->mkSymbol(
+        "nomodel_arr",
+        solver->mkArraySort(solver->mkBVSort(8), solver->mkBVSort(8)));
+    requireCode(solver->getArrayElement(arr, solver->mkBVFromDec(0, 8)));
+    requireCode(solver->getArrayValues(arr));
+  }
+
+  REQUIRE(solver->check() == camada::CheckResult::SAT);
+  REQUIRE(solver->getBVInBin(x).value() == "00000101");
+
+  // A scope change invalidates the model in both directions.
+  solver->push();
+  requireNoModel(x);
+  REQUIRE(solver->check() == camada::CheckResult::SAT);
+  solver->pop();
+  requireNoModel(x);
+
+  // So does asserting.
+  REQUIRE(solver->check() == camada::CheckResult::SAT);
+  solver->addConstraint(solver->mkEqual(x, solver->mkBVFromDec(6, 8)));
+  requireNoModel(x);
+
+  // UNSAT leaves no model to read.
+  REQUIRE(solver->check() == camada::CheckResult::UNSAT);
+  requireNoModel(x);
+
+  // checkSatAssuming leaves a readable model too. The default fallback
+  // pops its assumption scope before returning, which clears the flag;
+  // finishCheck() wraps the impl call, so the set always lands last.
+  solver->reset();
+  auto a = solver->mkSymbol("nomodel_a", solver->mkBoolSort());
+  auto z = solver->mkSymbol("nomodel_z", solver->mkBVSort(8));
+  solver->addConstraint(
+      solver->mkImplies(a, solver->mkEqual(z, solver->mkBVFromDec(9, 8))));
+  REQUIRE(solver->checkSatAssuming({a}) == camada::CheckResult::SAT);
+  REQUIRE(solver->getBVInBin(z).value() == "00001001");
+
+  // dumpModel reads the model like the getters do and must be gated the
+  // same way: unguarded it aborted on Z3 and emitted fabricated text on
+  // STP while the getter beside it correctly reported InvalidUsage.
+  // It returns void, so writing nothing is the equivalent of SMTError.
+  solver->reset();
+  auto d = solver->mkSymbol("nomodel_d", solver->mkBVSort(8));
+  solver->addConstraint(solver->mkEqual(d, solver->mkBVFromDec(3, 8)));
+  {
+    std::string Dump = "seed";
+    solver->dumpModel(Dump);
+    REQUIRE(Dump.empty());
+  }
+  REQUIRE(solver->check() == camada::CheckResult::SAT);
+  {
+    // Non-emptiness alone is too weak: cvc5's dump evaluated each
+    // *assertion* rather than each symbol, so it returned "true" under
+    // SAT and satisfied that check while carrying no model at all. Require
+    // the symbol to appear -- every backend names it, in its own syntax.
+    std::string Dump;
+    solver->dumpModel(Dump);
+    REQUIRE(!Dump.empty());
+    REQUIRE(Dump.find("nomodel_d") != std::string::npos);
+  }
+
+  // A model that binds no symbol reports nothing, so emptiness is a usable
+  // signal rather than one three backends could never produce: Z3 and Yices
+  // emit a bare newline of their own framing here, STP a 45-byte banner.
+  solver->reset();
+  {
+    solver->addConstraint(solver->mkBool(true));
+    REQUIRE(solver->check() == camada::CheckResult::SAT);
+    std::string Dump = "seed";
+    solver->dumpModel(Dump);
+    REQUIRE(Dump.empty());
+  }
+
+  // UNKNOWN is not a model. Most backends abort on a model query after
+  // one (Z3 throws, Bitwuzla and Yices abort, MathSAT segfaults), so the
+  // guard must reject it rather than pass it through. Skipped where the
+  // limit is unenforceable, since then nothing produces an UNKNOWN.
+  solver->reset();
+  if (solver->setTimeout(150)) {
+    // The limit survives reset() by design, and RESETANDTEST only resets, so
+    // a REQUIRE failure below would leak 150ms into every later fixture and
+    // bury this failure under unrelated UNKNOWNs. Clear it unconditionally.
+    TimeoutGuard ClearTimeout{solver};
+    auto p = assert_semiprime_factoring(solver, "nomodel");
+    // A backend that ignores the limit and actually decides this is fine
+    // -- then a model legitimately exists and the guard must allow it.
+    if (solver->check() == camada::CheckResult::UNKNOWN)
+      requireNoModel(p);
+  }
+
+  // And a reset clears it.
+  solver->reset();
+  auto y = solver->mkSymbol("nomodel_y", solver->mkBVSort(8));
+  solver->addConstraint(solver->mkEqual(y, solver->mkBVFromDec(7, 8)));
+  requireNoModel(y);
+  REQUIRE(solver->check() == camada::CheckResult::SAT);
+  REQUIRE(solver->getBVInBin(y).value() == "00000111");
 }
 
 inline void pop_underflow_rejected(const camada::SMTSolverRef &solver) {
@@ -916,6 +1243,19 @@ inline void int_bv_conversion_semantics(const camada::SMTSolverRef &solver) {
     solver->addConstraint(solver->mkNot(solver->mkEqual(NotX, MinusXMinusOne)));
     REQUIRE(solver->check() == camada::CheckResult::UNSAT);
   }
+
+  // A conversion built inside a scope is still tied to its integer after the
+  // pop: its handle stays valid, so its tie has to stay too (issue #365).
+  solver->reset();
+  {
+    auto x = solver->mkSymbol("i2b_x", solver->mkIntSort());
+    solver->push();
+    auto bv = solver->mkInt2BV(x, 8);
+    solver->pop();
+    solver->addConstraint(solver->mkEqual(x, solver->mkInt(5)));
+    solver->addConstraint(solver->mkEqual(bv, solver->mkBVFromDec(7, 8)));
+    REQUIRE(solver->check() == camada::CheckResult::UNSAT);
+  }
 }
 
 inline void arith_conversion_semantics(const camada::SMTSolverRef &solver) {
@@ -960,7 +1300,56 @@ inline void arith_symbolic_shift_semantics(const camada::SMTSolverRef &solver) {
   solver->addConstraint(solver->mkEqual(x, solver->mkInt("5")));
   solver->addConstraint(solver->mkEqual(k, solver->mkInt("3")));
   solver->addConstraint(solver->mkEqual(shl_expr, solver->mkInt("40")));
+  // The shift is an Int, so dividing it is integer division. Z3 before 5.4
+  // built 2^k as a Real, which made this real division (40/3, not 13).
+  solver->addConstraint(solver->mkEqual(
+      solver->mkArithDiv(shl_expr, solver->mkInt("3")), solver->mkInt("13")));
   REQUIRE(solver->check() == camada::CheckResult::SAT);
+}
+
+// A name reused with another sort gets a backend name of its own, numbered
+// from a counter. The counter belongs to the symbols that exist, so a reset
+// solver names them as a fresh one does, not from where the last run stopped.
+inline void
+symbol_alias_names_restart_after_reset(const camada::SMTSolverRef &solver) {
+  auto aliasDump = [&]() {
+    (void)solver->mkSymbol("x", solver->mkBVSort(8));
+    auto Aliased = solver->mkSymbol("x", solver->mkBoolSort());
+    std::string Out = "seed";
+    Aliased->dump(Out);
+    return Out;
+  };
+  const std::string First = aliasDump();
+  REQUIRE(First != "seed");
+  solver->reset();
+  REQUIRE(aliasDump() == First);
+}
+
+// The small-literal cache holds only -1, 0 and 1. Asking it for anything else
+// has to answer "not cached" rather than index past its three slots.
+inline void small_bv_cache_bounds(const camada::SMTSolverRef &solver) {
+  auto *Impl = dynamic_cast<camada::SMTSolverImpl *>(solver.get());
+  REQUIRE(Impl != nullptr);
+
+  auto bv8 = solver->mkBVSort(8);
+  (void)solver->mkBVFromDec(1, bv8);
+  REQUIRE(static_cast<bool>(Impl->cachedSmallBVExpr(1, 8)));
+
+  for (int64_t Value : {int64_t{2}, int64_t{-2}, int64_t{-5}, int64_t{1} << 40})
+    REQUIRE_FALSE(static_cast<bool>(Impl->cachedSmallBVExpr(Value, 8)));
+
+  // The last width the fixed table holds is cached; the next one is not.
+  auto Edge = solver->mkBVFromDec(1, 256);
+  REQUIRE(&*Impl->cachedSmallBVExpr(1, 256) == &*Edge);
+  REQUIRE(solver->mkBVFromDec(1, 257)->getWidth() == 257);
+  REQUIRE_FALSE(static_cast<bool>(Impl->cachedSmallBVExpr(1, 257)));
+
+  // Widths past the fixed table are built every time, not cached.
+  auto Wide = solver->mkBVFromDec(0, 1000);
+  REQUIRE(Wide->getWidth() == 1000);
+  REQUIRE_FALSE(static_cast<bool>(Impl->cachedSmallBVExpr(0, 1000)));
+  REQUIRE_FALSE(static_cast<bool>(
+      Impl->cachedSmallBVExpr(0, std::numeric_limits<unsigned>::max())));
 }
 
 inline void arena_stress_test(const camada::SMTSolverRef &solver) {
@@ -1006,4 +1395,107 @@ inline void shared_subterm_model_value(const camada::SMTSolverRef &solver) {
   auto val = solver->getBV(prod);
   REQUIRE(val);
   REQUIRE(val.value() == 36);
+}
+
+// renew() keeps every term, starts the new instance empty at scope 0, and
+// asserts camada's own facts again. Make builds a solver from a SolverConfig.
+template <typename Factory> void renew_semantics(Factory Make) {
+  {
+    auto solver = Make({});
+    auto bv8 = solver->mkBVSort(8);
+    auto x = solver->mkSymbol("x", bv8);
+    auto y = solver->mkSymbol("y", bv8);
+    auto xIs5 = solver->mkEqual(x, solver->mkBVFromDec(5, bv8));
+    solver->addConstraint(xIs5);
+    solver->push();
+    solver->addConstraint(solver->mkEqual(x, solver->mkBVFromDec(6, bv8)));
+    REQUIRE(solver->check() == camada::CheckResult::UNSAT);
+
+    // From inside a scope: the new instance is at scope 0 with nothing
+    // asserted, and the model is gone.
+    solver->renew();
+    REQUIRE_FALSE(solver->getBVUnsigned(x));
+    solver->push();
+    solver->addConstraint(solver->mkEqual(x, solver->mkBVFromDec(7, bv8)));
+    REQUIRE(solver->check() == camada::CheckResult::SAT); // x == 5 is gone
+    solver->pop();
+
+    // Every handle made before renew() still works, and builds new terms.
+    solver->addConstraint(xIs5);
+    solver->addConstraint(
+        solver->mkEqual(y, solver->mkBVAdd(x, solver->mkBVFromDec(1, bv8))));
+    REQUIRE(solver->check() == camada::CheckResult::SAT);
+    REQUIRE(solver->getBVUnsigned(x).value() == 5);
+    REQUIRE(solver->getBVUnsigned(y).value() == 6);
+    solver->push();
+    solver->addConstraint(solver->mkEqual(y, x));
+    REQUIRE(solver->check() == camada::CheckResult::UNSAT);
+    solver->pop();
+    REQUIRE(solver->check() == camada::CheckResult::SAT);
+  }
+
+  // Ackermann reads are tied by congruence axioms only camada asserts, so
+  // renew() has to assert them on the new instance, including those made
+  // inside a scope that was open at the time.
+  {
+    camada::SolverConfig Cfg;
+    Cfg.Arrays = camada::ArrayEncoding::Ackermann;
+    auto solver = Make(Cfg);
+    auto bv8 = solver->mkBVSort(8);
+    auto a = solver->mkSymbol("a", solver->mkArraySort(bv8, bv8));
+    auto i = solver->mkSymbol("i", bv8);
+    auto j = solver->mkSymbol("j", bv8);
+    auto ri = solver->mkArraySelect(a, i);
+    solver->push();
+    auto rj = solver->mkArraySelect(a, j);
+
+    solver->renew();
+    solver->addConstraint(solver->mkEqual(i, j));
+    solver->addConstraint(solver->mkNot(solver->mkEqual(ri, rj)));
+    REQUIRE(solver->check() == camada::CheckResult::UNSAT);
+  }
+
+  // fp-to-bits shadows need native FP.
+  if (!Make({})->supports(camada::SolverFeature::NativeFloatingPoint))
+    return;
+
+  // Asserting x == to_fp(bits) at scope 0 makes mkIEEEFPToBV(x) return bits.
+  // That rewrite relies on the equality, so renew() asserts it again even
+  // though the caller does not.
+  {
+    auto solver = Make({});
+    auto fp32 = solver->mkFP32Sort(camada::FPEncoding::Native);
+    auto x = solver->mkSymbol("x", fp32);
+    auto bits = solver->mkSymbol("bits", solver->mkBVSort(32));
+    solver->addConstraint(solver->mkEqual(x, solver->mkBVToIEEEFP(bits, fp32)));
+    auto xBits = solver->mkIEEEFPToBV(x);
+
+    solver->renew();
+    solver->addConstraint(
+        solver->mkFPEqual(x, solver->mkFP32(1.0f, camada::FPEncoding::Native)));
+    // The bits of 2.0f.
+    solver->addConstraint(
+        solver->mkEqual(xBits, solver->mkBVFromDec(0x40000000, 32)));
+    REQUIRE(solver->check() == camada::CheckResult::UNSAT);
+  }
+
+  // Only the equality that made the shadow is kept: a second equality for
+  // the same term is the caller's alone and does not survive renew().
+  {
+    auto solver = Make({});
+    auto fp32 = solver->mkFP32Sort(camada::FPEncoding::Native);
+    auto bv32 = solver->mkBVSort(32);
+    auto x = solver->mkSymbol("x", fp32);
+    auto b1 = solver->mkSymbol("b1", bv32);
+    auto b2 = solver->mkSymbol("b2", bv32);
+    solver->addConstraint(solver->mkEqual(x, solver->mkBVToIEEEFP(b1, fp32)));
+    solver->addConstraint(solver->mkEqual(x, solver->mkBVToIEEEFP(b2, fp32)));
+
+    solver->renew();
+    solver->addConstraint(
+        solver->mkEqual(b1, solver->mkBVFromDec(0x3f800000, 32)));
+    solver->addConstraint(
+        solver->mkEqual(b2, solver->mkBVFromDec(0x40000000, 32)));
+    REQUIRE(solver->check() == camada::CheckResult::SAT);
+  }
 }

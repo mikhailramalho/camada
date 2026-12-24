@@ -1,5 +1,6 @@
-include_directories(${CMAKE_SOURCE_DIR}/src)
-include_directories(${CMAKE_BINARY_DIR}/src)
+include_directories(${PROJECT_SOURCE_DIR}/src)
+include_directories(${PROJECT_BINARY_DIR}/include/camada)
+include_directories(${PROJECT_BINARY_DIR}/src)
 
 set(REGRESSION_TARGET_NAME ${PROJECT_NAME}-regression)
 set(BENCH_TARGET_NAME ${PROJECT_NAME}-bench)
@@ -13,10 +14,10 @@ function(compile_test)
     string(TOUPPER ${name} upper_name)
 
     if(CAMADA_SOLVER_${upper_name}_ENABLE AND ${name}_FOUND)
-      if(NOT EXISTS "${CMAKE_SOURCE_DIR}/regression/${lower_name}.test.cpp")
+      if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${lower_name}.test.cpp")
         message(
           FATAL_ERROR
-            "Could not find regression file ${CMAKE_SOURCE_DIR}/regression/${lower_name}.test.cpp"
+            "Could not find regression file ${CMAKE_CURRENT_SOURCE_DIR}/${lower_name}.test.cpp"
         )
       endif()
       list(APPEND solver_src_test_files "${lower_name}.test.cpp")
@@ -29,7 +30,7 @@ function(compile_test)
 endfunction()
 
 if(NOT TARGET Catch2::Catch2)
-  find_package(Catch2 3 REQUIRED)
+  find_package(Catch2 ${CAMADA_CATCH2_MIN_VERSION} REQUIRED)
 endif()
 if(DEFINED Catch2_SOURCE_DIR)
   list(APPEND CMAKE_MODULE_PATH "${Catch2_SOURCE_DIR}/extras")
@@ -38,7 +39,10 @@ endif()
 # add each solver specific implementation, if it is enabled
 compile_test("Bitwuzla;CVC5;MathSAT;STP;Yices;Z3")
 
-set(REGRESSION_SOURCES main.cpp "${solver_test_files}")
+set(REGRESSION_SOURCES main.cpp ndebug.test.cpp "${solver_test_files}")
+# Checks that the installed headers do not change layout with NDEBUG.
+set_source_files_properties(ndebug.test.cpp PROPERTIES COMPILE_DEFINITIONS
+                                                       NDEBUG)
 if(CAMADA_SOLVER_SMTLIB_ENABLE)
   list(APPEND REGRESSION_SOURCES smtlib.test.cpp)
 endif()
@@ -190,7 +194,8 @@ if(CAMADA_SOLVER_SMTLIB_ENABLE)
 endif()
 
 if(${CAMADA_SOLVER_Z3_ENABLE})
-  target_link_libraries(${REGRESSION_TARGET_NAME} PUBLIC ${CAMADA_Z3_LIB})
+  target_link_libraries(${REGRESSION_TARGET_NAME}
+                        PUBLIC ${CAMADA_Z3_LINK_LIBRARIES})
   target_include_directories(${REGRESSION_TARGET_NAME}
                              PRIVATE ${CAMADA_Z3_INCLUDE_DIR})
   # Tell the regression sources whether Z3 was compiled in. Per-backend test

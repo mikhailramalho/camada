@@ -52,8 +52,8 @@ public:
 
   unsigned getWidthFromSolver() const override;
 
-  void dump() const override;
   void dump(std::string &Out) const override;
+  using SMTSort::dump;
 };
 
 /// Structural SMT-LIB term. Head is either the complete text of a terminal
@@ -82,8 +82,8 @@ public:
 
   bool equal_to(SMTExpr const &Other) const override;
 
-  void dump() const override;
   void dump(std::string &Out) const override;
+  using SMTExpr::dump;
 };
 
 /// Emits SMT-LIB output to a file (or stdout if path is "-").
@@ -104,9 +104,15 @@ public:
 
   bool isOpen() const { return Out != nullptr; }
 
+  /// Why the constructor failed, empty when it succeeded. Opening the script
+  /// file is an environment failure the caller can act on, so it is reported
+  /// through createSMTLIBSolver rather than aborting.
+  const std::string &openError() const { return OpenError; }
+
 private:
   std::FILE *Out = nullptr;
   bool OwnsHandle = false;
+  std::string OpenError;
 };
 
 /// Drives an external SMT-LIB-speaking solver via stdin/stdout pipes.
@@ -125,6 +131,12 @@ public:
   ProcessEmitter(const ProcessEmitter &) = delete;
   ProcessEmitter &operator=(const ProcessEmitter &) = delete;
   ~ProcessEmitter() noexcept;
+
+  /// Why the constructor failed, empty when it succeeded. Running out of
+  /// descriptors or process slots is an environment failure the caller can
+  /// act on, so it is reported through createSMTLIBSolver rather than
+  /// aborting.
+  const std::string &spawnError() const { return SpawnError; }
 
   /// Write a chunk of SMT-LIB text to the child's stdin. The caller is
   /// responsible for terminating each command with a newline.
@@ -167,6 +179,7 @@ private:
   std::FILE *In = nullptr;  // read side: child's stdout
   std::FILE *Out = nullptr; // write side: child's stdin
   long Pid = -1;            // typed as long to avoid leaking <sys/types.h>
+  std::string SpawnError;
 };
 
 /// Tag type used to disambiguate the SMTLIBSolver constructor that spawns a
@@ -383,6 +396,11 @@ protected:
                           const SMTSortRef &Sort) override;
   SMTExprRef mkArrayConstImpl(const SMTSortRef &IndexSort,
                               const SMTExprRef &InitValue) override;
+  /// ((as const ...) v) with a non-literal v is not portable: z3 accepts it,
+  /// cvc5 rejects the script ("expected a value"), and the pipe cannot know
+  /// which child it drives. Only literal initializers go native; the rest take
+  /// the lazy lowering, which every child accepts.
+  bool nativeConstArrayAccepts(const SMTExprRef &InitValue) const override;
 
   // --- native FP literals + RM ---
   SMTExprRef mkFPFromBinImpl(const std::string &FP, unsigned EWidth) override;
@@ -511,7 +529,20 @@ protected:
   void dumpImpl(std::string &Out) override;
   void dumpModelImpl(std::string &Out) override;
 
+public:
+  /// Why construction failed, empty when it succeeded. createSMTLIBSolver
+  /// checks this and reports an SMTError rather than handing back a solver
+  /// whose child never started or whose script file never opened.
+  std::string setupError() const;
+
+  /// Set when the child solver rejects a command in the construction-time
+  /// preamble. The emitters report their own spawn and open failures;
+  /// this covers a child that starts but refuses to negotiate, which is a
+  /// backend failure rather than caller error and so must not abort.
+  std::string PreambleError;
+
   std::string getSolverNameAndVersion() const override;
+  SolverKind getSolverKind() const override { return SolverKind::SMTLIB; }
 
 public:
   /// Test-only: parse a `(get-value ...)` Int-typed model value into a

@@ -49,26 +49,22 @@ def parse_file(path: Path) -> dict[str, dict[str, object]]:
     return parse_lines(path.read_text().splitlines(), str(path))
 
 
+def bench_cmd(binary: Path, iterations: int, cpu: int, case_filter: str) -> list[str]:
+    cmd = ["schedtool", "-a", str(cpu), "-n", "20", "-e", str(binary)]
+    cmd += ["bitwuzla", str(iterations)]
+    return cmd + [case_filter] if case_filter else cmd
+
+
 def run_benchmark(
-    binary: Path, iterations: int, cpu: int
+    binary: Path, iterations: int, cpu: int, case_filter: str = ""
 ) -> dict[str, dict[str, object]]:
-    cmd = [
-        "schedtool",
-        "-a",
-        str(cpu),
-        "-n",
-        "20",
-        "-e",
-        str(binary),
-        "bitwuzla",
-        str(iterations),
-    ]
+    cmd = bench_cmd(binary, iterations, cpu, case_filter)
     proc = subprocess.run(cmd, check=True, capture_output=True, text=True)
     return parse_lines(proc.stdout.splitlines(), f"cpu{cpu}")
 
 
 def run_benchmarks(
-    binary: Path, iterations: int, runs: int
+    binary: Path, iterations: int, runs: int, case_filter: str = ""
 ) -> list[dict[str, dict[str, object]]]:
     cpu_count = os.cpu_count() or 1
     results: list[dict[str, dict[str, object]]] = []
@@ -78,17 +74,7 @@ def run_benchmarks(
         batch_size = min(cpu_count, runs - launched)
         procs: list[tuple[int, subprocess.Popen[str]]] = []
         for cpu in range(batch_size):
-            cmd = [
-                "schedtool",
-                "-a",
-                str(cpu),
-                "-n",
-                "20",
-                "-e",
-                str(binary),
-                "bitwuzla",
-                str(iterations),
-            ]
+            cmd = bench_cmd(binary, iterations, cpu, case_filter)
             procs.append(
                 (
                     cpu,
@@ -166,7 +152,7 @@ def sign_test_p_value(samples: list[float], baseline: float) -> float:
     lt = sum(1 for sample in samples if sample < baseline)
     n = gt + lt
     if n == 0:
-      return 1.0
+        return 1.0
 
     k = min(gt, lt)
     tail = sum(math.comb(n, i) for i in range(0, k + 1)) / (2**n)
@@ -174,12 +160,16 @@ def sign_test_p_value(samples: list[float], baseline: float) -> float:
 
 
 def pct_change(old: float, new: float) -> float:
-    return ((new - old) / old) * 100.0
+    return ((new - old) / old) * 100.0 if old != 0 else 0.0
+
+
+def verdict(old: float, new: float) -> str:
+    return "improved" if new < old else "regressed" if new > old else "unchanged"
 
 
 def format_change(name: str, baseline: float, new: float, p_value: float) -> str:
     delta = pct_change(baseline, new)
-    word = "improved" if new < baseline else "regressed" if new > baseline else "unchanged"
+    word = verdict(baseline, new)
     return (
         f"{name}: {word} "
         f"({baseline:.2f} -> {new:.2f} ns/iter, {delta:+.2f}%, p={p_value:.4f})"
@@ -190,13 +180,7 @@ def format_overall_change(
     baseline_total: float, current_total: float, p_value: float
 ) -> str:
     delta = pct_change(baseline_total, current_total)
-    word = (
-        "improved"
-        if current_total < baseline_total
-        else "regressed"
-        if current_total > baseline_total
-        else "unchanged"
-    )
+    word = verdict(baseline_total, current_total)
     return (
         f"Overall: {word} "
         f"({baseline_total:.2f} -> {current_total:.2f} total ns/iter, "
@@ -205,82 +189,34 @@ def format_overall_change(
 
 
 def format_memory_change(name: str, baseline: float, new: float) -> str:
-    delta = pct_change(baseline, new) if baseline != 0 else 0.0
-    word = "improved" if new < baseline else "regressed" if new > baseline else "unchanged"
+    delta = pct_change(baseline, new)
+    word = verdict(baseline, new)
     return (
         f"{name}: {word} "
         f"({baseline:.0f} -> {new:.0f} KiB retained RSS, {delta:+.2f}%)"
     )
 
 
-def format_overall_memory_change(baseline_total: float, current_total: float) -> str:
-    delta = pct_change(baseline_total, current_total) if baseline_total != 0 else 0.0
-    word = (
-        "improved"
-        if current_total < baseline_total
-        else "regressed"
-        if current_total > baseline_total
-        else "unchanged"
-    )
+def format_overall_memory_change(
+    baseline_total: float, current_total: float
+) -> str:
+    delta = pct_change(baseline_total, current_total)
+    word = verdict(baseline_total, current_total)
     return (
         f"Overall retained RSS: {word} "
         f"({baseline_total:.0f} -> {current_total:.0f} KiB, {delta:+.2f}%)"
     )
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(
-        description=(
-            "Run camada-bench with schedtool in parallel across available "
-            "CPUs, compute median per benchmark, and compare against "
-            "scripts/baseline.txt."
-        )
-    )
-    parser.add_argument("binary", type=Path, help="Path to camada-bench binary")
-    parser.add_argument("iterations", type=int, help="Benchmark iteration count")
-    parser.add_argument(
-        "--baseline",
-        type=Path,
-        default=Path(__file__).with_name("baseline.txt"),
-        help="Path to the baseline benchmark file",
-    )
-    parser.add_argument(
-        "--write-baseline",
-        action="store_true",
-        help="Write the 10-run medians to scripts/baseline.txt instead of comparing",
-    )
-    args = parser.parse_args()
-
-    baseline_path = args.baseline
-
-    cpu_count = os.cpu_count() or 1
-    runs_to_execute = max(DEFAULT_MIN_RUNS, cpu_count * RUNS_PER_CPU)
-    print(
-        f"Running {runs_to_execute} benchmarks across up to {cpu_count} CPUs...",
-        file=sys.stderr,
-    )
-    runs = run_benchmarks(args.binary, args.iterations, runs_to_execute)
-
-    medians = compute_medians(runs)
-    if not medians:
-        print("No benchmark lines found in benchmark output", file=sys.stderr)
-        return 1
-
-    if args.write_baseline:
-        write_baseline(baseline_path, medians)
-        print(
-            f"Wrote baseline medians from {runs_to_execute} runs to {baseline_path}"
-        )
-        return 0
-
-    baseline = parse_file(baseline_path)
-    if not baseline:
-        print(f"No benchmark lines found in {baseline_path}", file=sys.stderr)
-        return 1
-
-    common_names = sorted(set(baseline) & set(medians))
-    baseline_only = sorted(set(baseline) - set(medians))
-    median_only = sorted(set(medians) - set(baseline))
+def compare_and_print(
+    baseline: dict[str, dict[str, object]],
+    current: dict[str, dict[str, object]],
+    current_runs: list[dict[str, dict[str, object]]],
+    baseline_runs: list[dict[str, dict[str, object]]] | None = None,
+) -> None:
+    common_names = sorted(set(baseline) & set(current))
+    baseline_only = sorted(set(baseline) - set(current))
+    current_only = sorted(set(current) - set(baseline))
 
     improved: list[str] = []
     regressed: list[str] = []
@@ -292,16 +228,24 @@ def main() -> int:
     current_total = 0.0
     baseline_rss_total = 0.0
     current_rss_total = 0.0
+    base_runs = (
+        baseline_runs if baseline_runs is not None else [None] * len(current_runs)
+    )
 
     for name in common_names:
         old = float(baseline[name]["ns_per_iter"])
-        cur = float(medians[name]["ns_per_iter"])
+        cur = float(current[name]["ns_per_iter"])
         baseline_total += old
         current_total += cur
-        samples = [
-            float(run[name]["ns_per_iter"]) for run in runs if name in run
+        # Unpaired runs compare against the baseline's mean; paired runs
+        # against the baseline run made alongside each.
+        diffs = [
+            float(cur_run[name]["ns_per_iter"])
+            - (float(base_run[name]["ns_per_iter"]) if base_run is not None else old)
+            for base_run, cur_run in zip(base_runs, current_runs)
+            if name in cur_run and (base_run is None or name in base_run)
         ]
-        p_value = sign_test_p_value(samples, old)
+        p_value = sign_test_p_value(diffs, 0.0)
         if cur < old:
             improved.append(format_change(name, old, cur, p_value))
         elif cur > old:
@@ -310,7 +254,7 @@ def main() -> int:
             unchanged.append(format_change(name, old, cur, p_value))
 
         old_rss = float(baseline[name]["rss_delta_kb"])
-        cur_rss = float(medians[name]["rss_delta_kb"])
+        cur_rss = float(current[name]["rss_delta_kb"])
         baseline_rss_total += old_rss
         current_rss_total += cur_rss
         if cur_rss < old_rss:
@@ -320,15 +264,19 @@ def main() -> int:
         else:
             memory_unchanged.append(format_memory_change(name, old_rss, cur_rss))
 
-    print(
-        f"Compared baseline against medians from {runs_to_execute} runs "
-        f"(two-sided sign-test p-values)."
-    )
-    total_samples = [
-        sum(float(run[name]["ns_per_iter"]) for name in common_names if name in run)
-        for run in runs
+    def run_total(run: dict[str, dict[str, object]]) -> float:
+        return sum(
+            float(run[name]["ns_per_iter"]) for name in common_names if name in run
+        )
+
+    total_diffs = [
+        run_total(cur_run) - (
+            run_total(base_run) if base_run is not None else baseline_total
+        )
+        for base_run, cur_run in zip(base_runs, current_runs)
     ]
-    overall_p_value = sign_test_p_value(total_samples, baseline_total)
+    overall_p_value = sign_test_p_value(total_diffs, 0.0)
+
     print(format_overall_change(baseline_total, current_total, overall_p_value))
 
     if regressed:
@@ -375,11 +323,140 @@ def main() -> int:
         for name in baseline_only:
             print(f"  {name}")
 
-    if median_only:
+    if current_only:
         print()
         print("Only in current medians:")
-        for name in median_only:
+        for name in current_only:
             print(f"  {name}")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Run camada-bench with schedtool in parallel across available "
+            "CPUs, compute median per benchmark, and compare against "
+            "scripts/baseline.txt."
+        )
+    )
+    parser.add_argument("binary", type=Path, help="Path to camada-bench binary")
+    parser.add_argument("iterations", type=int, help="Benchmark iteration count")
+    parser.add_argument(
+        "--baseline",
+        type=Path,
+        default=Path(__file__).with_name("baseline.txt"),
+        help="Path to the baseline benchmark file",
+    )
+    parser.add_argument(
+        "--write-baseline",
+        action="store_true",
+        help="Write the 10-run medians to scripts/baseline.txt instead of comparing",
+    )
+    parser.add_argument(
+        "--baseline-binary",
+        type=Path,
+        help=(
+            "Run paired A/B samples against this baseline binary instead of "
+            "comparing current samples to a median-only baseline file"
+        ),
+    )
+    parser.add_argument(
+        "--runs",
+        type=int,
+        help="Number of measured runs to execute",
+    )
+    parser.add_argument(
+        "--cpu",
+        type=int,
+        default=0,
+        help="CPU to pin paired A/B runs to when --baseline-binary is used",
+    )
+    parser.add_argument(
+        "--warmups",
+        type=int,
+        default=1,
+        help="Warmup pairs to discard before paired A/B measurement",
+    )
+    parser.add_argument(
+        "--case-filter",
+        default="",
+        help="Optional benchmark case substring passed to camada-bench",
+    )
+    args = parser.parse_args()
+
+    baseline_path = args.baseline
+
+    cpu_count = os.cpu_count() or 1
+    runs_to_execute = args.runs or max(DEFAULT_MIN_RUNS, cpu_count * RUNS_PER_CPU)
+
+    if args.baseline_binary:
+        if args.runs is None:
+            runs_to_execute = DEFAULT_MIN_RUNS
+        def run(binary: Path) -> dict[str, dict[str, object]]:
+            return run_benchmark(
+                binary, args.iterations, args.cpu, args.case_filter
+            )
+
+        for _ in range(args.warmups):
+            run(args.baseline_binary)
+            run(args.binary)
+
+        print(
+            f"Running {runs_to_execute} paired A/B benchmarks on CPU {args.cpu}...",
+            file=sys.stderr,
+        )
+        baseline_runs: list[dict[str, dict[str, object]]] = []
+        current_runs: list[dict[str, dict[str, object]]] = []
+        for i in range(runs_to_execute):
+            # Alternate which binary runs first, so neither always gets the
+            # warmer cache.
+            if i % 2 == 0:
+                baseline_runs.append(run(args.baseline_binary))
+                current_runs.append(run(args.binary))
+            else:
+                current_runs.append(run(args.binary))
+                baseline_runs.append(run(args.baseline_binary))
+
+        baseline_medians = compute_medians(baseline_runs)
+        current_medians = compute_medians(current_runs)
+        print(
+            f"Compared paired medians from {runs_to_execute} baseline/current "
+            "run pairs (two-sided paired sign-test p-values)."
+        )
+        compare_and_print(
+            baseline_medians, current_medians, current_runs, baseline_runs
+        )
+        return 0
+
+    print(
+        f"Running {runs_to_execute} benchmarks across up to {cpu_count} CPUs...",
+        file=sys.stderr,
+    )
+    runs = run_benchmarks(
+        args.binary, args.iterations, runs_to_execute, args.case_filter
+    )
+
+    medians = compute_medians(runs)
+    if not medians:
+        print("No benchmark lines found in benchmark output", file=sys.stderr)
+        return 1
+
+    if args.write_baseline:
+        write_baseline(baseline_path, medians)
+        print(
+            f"Wrote baseline medians from {runs_to_execute} runs to {baseline_path}"
+        )
+        return 0
+
+    baseline = parse_file(baseline_path)
+    if not baseline:
+        print(f"No benchmark lines found in {baseline_path}", file=sys.stderr)
+        return 1
+
+    print(
+        f"Compared baseline against medians from {runs_to_execute} runs "
+        f"(two-sided sign-test p-values)."
+    )
+    compare_and_print(baseline, medians, runs)
 
     return 0
 

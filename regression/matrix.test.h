@@ -1,0 +1,165 @@
+// The backend x group cross product. CAMADA_SHARED_MATRIX(Backend, Factory)
+// in each <backend>.test.cpp instantiates one TEST_CASE per shared fixture
+// group, so every backend runs every group by default and each cell is its
+// own ctest unit. A backend leaves a cell only through:
+//
+//   - a capability gate: supports() says the feature is absent, the case
+//     SKIPs, and the backend file pins the rejection with its own
+//     "Unsupported ..." case; or
+//   - an entry in MatrixExclusions below, whose reason string is mandatory.
+//
+// Never by omission: a hole in the matrix is always explained in the output,
+// and every exclusion reason is the record a future "can we re-enable
+// this?" starts from.
+
+#pragma once
+
+#include "tests.h"
+
+#include <catch2/catch_test_macros.hpp>
+#include <cstring>
+
+namespace camada_matrix {
+
+struct Exclusion {
+  const char *Backend; // the tag spelling, e.g. "Z3"
+  const char *Group;
+  const char *Reason;
+};
+
+// Opt-outs for anything supports() cannot express: upstream bugs, or theory
+// limits that have no SolverFeature.
+constexpr Exclusion MatrixExclusions[] = {
+    {"STP", "nesting",
+     "STP's array theory is BV-indexed/BV-valued only, so nested array "
+     "sorts abort at construction; the Unsupported nested* STP cases pin "
+     "those aborts"},
+    {"STP", "nesting-native-const",
+     "same as nesting: STP's array theory cannot sort nested arrays"},
+    {"Yices", "arith-symbolic-shift",
+     "the Yices backend has no symbolic-amount shift (mkArithShl with a "
+     "non-constant amount is unimplemented), whatever logic the context has"},
+};
+
+// The reason a (Backend, Group) cell is excluded from Table, or null.
+template <std::size_t N>
+const char *excluded(const Exclusion (&Table)[N], const char *Backend,
+                     const char *Group) {
+  for (const auto &E : Table)
+    if (std::strcmp(E.Backend, Backend) == 0 &&
+        std::strcmp(E.Group, Group) == 0)
+      return E.Reason;
+  return nullptr;
+}
+
+} // namespace camada_matrix
+
+#define CAMADA_MATRIX_CASE(Backend, Group, ...)                                \
+  TEST_CASE(Group " group " #Backend " test", "[" #Backend "][matrix]") {      \
+    if (const char *Why = camada_matrix::excluded(                             \
+            camada_matrix::MatrixExclusions, #Backend, Group))                 \
+      SKIP(Why);                                                               \
+    __VA_ARGS__                                                                \
+  }
+
+// A group that is just one function over a fresh solver.
+#define CAMADA_MATRIX_GROUP(Backend, Factory, Group, GroupFn)                  \
+  CAMADA_MATRIX_CASE(Backend, Group, {                                         \
+    auto solver = Factory({});                                                 \
+    GroupFn(solver);                                                           \
+  })
+
+// A group that needs a feature the backend may lack. Without it the cell
+// proves the rejection instead (Unsupported must reject, not be undefined
+// behavior) and reports Skipped: the semantics did not run.
+#define CAMADA_REJECTED_WITHOUT(Feature, ...)                                  \
+  if (!solver->supports(camada::SolverFeature::Feature)) {                     \
+    __VA_ARGS__                                                                \
+    SKIP("feature absent: rejection verified, semantics not run");             \
+  }
+
+// A group that only needs Int/Real arithmetic to exist.
+#define CAMADA_MATRIX_ARITH_GROUP(Backend, Factory, Group, Fn)                 \
+  CAMADA_MATRIX_CASE(Backend, Group, {                                         \
+    auto solver = Factory({});                                                 \
+    if (!solver->supports(camada::SolverFeature::IntRealArithmetic))           \
+      SKIP("no Int/Real arithmetic");                                          \
+    Fn(solver);                                                                \
+  })
+
+// clang-format off
+#define CAMADA_SHARED_MATRIX(Backend, Factory)                                 \
+  CAMADA_MATRIX_GROUP(Backend, Factory, "core", tests_core)                    \
+  CAMADA_MATRIX_GROUP(Backend, Factory, "arrays", tests_arrays)                \
+  CAMADA_MATRIX_GROUP(Backend, Factory, "tuples", tests_tuples)                \
+  CAMADA_MATRIX_GROUP(Backend, Factory, "fp", tests_fp)                        \
+  CAMADA_MATRIX_GROUP(Backend, Factory, "fxp", tests_fxp)                      \
+  CAMADA_MATRIX_GROUP(Backend, Factory, "nesting", tests_nesting)              \
+  CAMADA_MATRIX_GROUP(Backend, Factory, "nesting-native-const",                \
+                      tests_nesting_native_const)                              \
+  CAMADA_MATRIX_CASE(Backend, "uf", {                                          \
+    auto solver = Factory({});                                                 \
+    CAMADA_REJECTED_WITHOUT(UninterpretedFunctions,                            \
+      require_abort([&]() {                                                    \
+        auto bv4 = solver->mkBVSort(4);                                        \
+        auto fn = solver->mkFunctionSort({bv4}, bv4);                          \
+        (void)solver->mkSymbol("f", fn);                                       \
+      });)                                                                     \
+    uf_semantics(solver);                                                      \
+  })                                                                           \
+  CAMADA_MATRIX_CASE(Backend, "quantifiers", {                                 \
+    auto solver = Factory({});                                                 \
+    CAMADA_REJECTED_WITHOUT(Quantifiers,                                       \
+      require_abort([&]() {                                                    \
+        auto x = solver->mkSymbol("x", solver->mkBVSort(4));                   \
+        (void)solver->mkForall({x}, solver->mkEqual(x, x));                    \
+      });                                                                      \
+      require_abort([&]() {                                                    \
+        auto x = solver->mkSymbol("x", solver->mkBVSort(4));                   \
+        (void)solver->mkExists({x}, solver->mkEqual(x, x));                    \
+      });)                                                                     \
+    quantifier_semantics(solver);                                              \
+  })                                                                           \
+  CAMADA_MATRIX_CASE(Backend, "arith", {                                       \
+    auto solver = Factory({});                                                 \
+    CAMADA_REJECTED_WITHOUT(IntRealArithmetic,                                 \
+      require_abort([&]() { (void)solver->mkIntSort(); });                     \
+      require_abort([&]() { (void)solver->mkRealSort(); });)                   \
+    tests_arith(solver);                                                       \
+  })                                                                           \
+  CAMADA_MATRIX_ARITH_GROUP(Backend, Factory, "arith-symbolic-shift",          \
+                            arith_symbolic_shift_semantics)                    \
+  CAMADA_MATRIX_ARITH_GROUP(Backend, Factory, "tuple-with-int",                \
+                            tuple_semantics_with_int)                          \
+  CAMADA_MATRIX_CASE(Backend, "ackermann-arrays", {                            \
+    camada::SolverConfig Cfg;                                                  \
+    Cfg.Arrays = camada::ArrayEncoding::Ackermann;                             \
+    auto solver = Factory(Cfg);                                                \
+    ack_array_tests(solver);                                                   \
+  })                                                                           \
+  CAMADA_MATRIX_CASE(Backend, "camada-tuples", {                               \
+    camada::SolverConfig Cfg;                                                  \
+    Cfg.Tuples = camada::TupleEncoding::Camada;                                \
+    auto solver = Factory(Cfg);                                                \
+    /* supports() reports the backend capability, so a native-datatype */      \
+    /* backend still claims it here; tupleMode() is what says this */          \
+    /* instance will not use them. Without native datatypes the plain */       \
+    /* tuples group already runs the Camada lowering. */                       \
+    if (!solver->supports(camada::SolverFeature::NativeTuples))                \
+      SKIP("no native datatypes; the tuples group already runs the Camada "    \
+           "lowering here");                                                   \
+    REQUIRE(solver->tupleMode() == camada::TupleEncoding::Camada);             \
+    tests_camada_tuples(solver);                                               \
+  })                                                                           \
+  CAMADA_MATRIX_CASE(Backend, "foreign-handles", {                             \
+    auto a = Factory({});                                                      \
+    auto b = Factory({});                                                      \
+    foreign_handle_rejected(a, b);                                             \
+  })                                                                           \
+  CAMADA_MATRIX_CASE(Backend, "renew", {                                       \
+    auto solver = Factory({});                                                 \
+    CAMADA_REJECTED_WITHOUT(Renew,                                             \
+      require_abort([&]() { solver->renew(); });)                              \
+    renew_semantics(Factory);                                                  \
+  })
+// clang-format on

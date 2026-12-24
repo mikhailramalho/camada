@@ -1,11 +1,15 @@
-
-#if SOLVER_SMTLIB_ENABLED
-#include "smtlib_pipeline.test.h"
-#endif
+#include "matrix.test.h"
 #include "tests.h"
 
+// One test case per shared fixture group; capability gates and
+// exclusions live in matrix.test.h.
+CAMADA_SHARED_MATRIX(Yices, camada::createYicesSolver)
+
+#include <atomic>
 #include <catch2/catch_test_macros.hpp>
 #include <solvers/yicessolver.h>
+#include <thread>
+#include <vector>
 
 // SolverConfig::Logic drives the Yices context logic; it must survive
 // reset(), which recreates the context.
@@ -37,32 +41,6 @@ TEST_CASE("Config logic Yices test", "[YICES]") {
   });
 }
 
-TEST_CASE("Ackermann arrays Yices test", "[YICES]") {
-  camada::SolverConfig Cfg;
-  Cfg.Arrays = camada::ArrayEncoding::Ackermann;
-  auto yices = camada::createYicesSolver(Cfg);
-  ack_array_tests(yices);
-}
-
-TEST_CASE("Simple Yices test", "[YICES]") {
-  // Create Yices Solver
-  auto yices = camada::createYicesSolver();
-  tests(yices);
-}
-
-TEST_CASE("UF Yices test", "[YICES]") {
-  auto yices = camada::createYicesSolver();
-  uf_semantics(yices);
-}
-
-TEST_CASE("Unsupported quantifiers Yices test", "[YICES]") {
-  auto yices = camada::createYicesSolver();
-  require_abort([&]() {
-    auto x = yices->mkSymbol("x", yices->mkBVSort(4));
-    (void)yices->mkExists({x}, yices->mkEqual(x, x));
-  });
-}
-
 TEST_CASE("Arith Yices test", "[YICES]") {
 
   class myYicesArithSolver : public camada::YicesSolver {
@@ -80,6 +58,7 @@ TEST_CASE("Arith Yices test", "[YICES]") {
   {
     camada::SMTSolverRef yices =
         std::make_unique<myYicesArithSolver>("QF_UFLIA");
+    REQUIRE(yices->supports(camada::SolverFeature::IntRealArithmetic));
     auto int_sort = yices->mkIntSort();
     auto x = yices->mkSymbol("x", int_sort);
     auto one = yices->mkInt(1);
@@ -94,6 +73,7 @@ TEST_CASE("Arith Yices test", "[YICES]") {
   {
     camada::SMTSolverRef yices =
         std::make_unique<myYicesArithSolver>("QF_UFLRA");
+    REQUIRE(yices->supports(camada::SolverFeature::IntRealArithmetic));
     auto real_sort = yices->mkRealSort();
     auto r = yices->mkSymbol("r", real_sort);
     auto one = yices->mkReal(1);
@@ -108,6 +88,7 @@ TEST_CASE("Arith Yices test", "[YICES]") {
   {
     camada::SMTSolverRef yices =
         std::make_unique<myYicesArithSolver>("QF_UFLRA");
+    REQUIRE(yices->supports(camada::SolverFeature::IntRealArithmetic));
     arith_model_queries(yices);
   }
 
@@ -116,12 +97,14 @@ TEST_CASE("Arith Yices test", "[YICES]") {
     // through a context configured for a combined logic.
     camada::SMTSolverRef yices =
         std::make_unique<myYicesArithSolver>("QF_UFBVLIA");
+    REQUIRE(yices->supports(camada::SolverFeature::IntRealArithmetic));
     int_bv_conversion_semantics(yices);
   }
 
   {
     camada::SMTSolverRef yices =
         std::make_unique<myYicesArithSolver>("QF_UFLIRA");
+    REQUIRE(yices->supports(camada::SolverFeature::IntRealArithmetic));
     arith_conversion_semantics(yices);
   }
 }
@@ -173,153 +156,136 @@ TEST_CASE("Yices multi-instance lifecycle edge case", "[YICES]") {
   REQUIRE(yices2->check() == camada::CheckResult::SAT); // Still SAT
 }
 
-#if SOLVER_SMTLIB_ENABLED
-// ---------------------------------------------------------------------------
-// SMT-LIB pipeline tests against the yices-smt2 binary. yices-smt2 supports
-// BV, Bool, arrays, FP-BV (via bit-blast), Int, Real, and UF. It does NOT
-// support native FP, quantifiers under logic ALL, or `declare-datatypes`.
-// The fp_equal NativeFP fixture is therefore absent.
-// ---------------------------------------------------------------------------
-
-#define CAMADA_YICES_SMTLIB_PIPELINE_TEST(NameStr, RunFn)                      \
-  TEST_CASE("SMTLIB pipeline: " NameStr " [yices-smt2]",                       \
-            "[YICES][SMTLIB][pipeline]") {                                     \
-    CAMADA_SMTLIB_REQUIRE_BINARY(camada_smtlib_pipeline::yicesSmt2Command(),   \
-                                 "yices-smt2");                                \
-    camada_smtlib_pipeline::RunFn(Cmd);                                        \
-  }
-
-CAMADA_YICES_SMTLIB_PIPELINE_TEST("public factory works",
-                                  runSMTLIBPublicFactory)
-CAMADA_YICES_SMTLIB_PIPELINE_TEST("dual emitter logs to file too",
-                                  runSMTLIBDualEmitter)
-
-#undef CAMADA_YICES_SMTLIB_PIPELINE_TEST
-
-// `MakeFn` is the camada_smtlib_pipeline factory used to construct the
-// SMTLIBSolver — pass `makeSMTLIBSolver` for the default native-tuple
-// configuration, or `makeSMTLIBSolverCamadaTuples` to lower tuples into
-// per-field BV/Bool symbols on the wire (required against children that
-// reject `(declare-datatypes ...)`).
-#define CAMADA_YICES_SMTLIB_SHARED_TEST(NameStr, FixtureCall, MakeFn)          \
-  TEST_CASE("SMTLIB pipeline: " NameStr " [yices-smt2]",                       \
-            "[YICES][SMTLIB][pipeline]") {                                     \
-    CAMADA_SMTLIB_REQUIRE_BINARY(camada_smtlib_pipeline::yicesSmt2Command(),   \
-                                 "yices-smt2");                                \
-    camada::SMTSolverRef solver = camada_smtlib_pipeline::MakeFn(Cmd);         \
-    FixtureCall;                                                               \
-  }
-
-CAMADA_YICES_SMTLIB_SHARED_TEST("equal_ten", equal_ten(solver),
-                                makeSMTLIBSolver)
-CAMADA_YICES_SMTLIB_SHARED_TEST("implies_semantics", implies_semantics(solver),
-                                makeSMTLIBSolver)
-CAMADA_YICES_SMTLIB_SHARED_TEST("implies_true_implies_false",
-                                implies_true_implies_false(solver),
-                                makeSMTLIBSolver)
-CAMADA_YICES_SMTLIB_SHARED_TEST("check_sat_assuming_semantics",
-                                check_sat_assuming_semantics(solver),
-                                makeSMTLIBSolver)
-CAMADA_YICES_SMTLIB_SHARED_TEST("bv_lshr_semantics", bv_lshr_semantics(solver),
-                                makeSMTLIBSolver)
-CAMADA_YICES_SMTLIB_SHARED_TEST("incremental_push_pop",
-                                incremental_push_pop(solver), makeSMTLIBSolver)
-CAMADA_YICES_SMTLIB_SHARED_TEST("symbol_cache_survives_push_pop",
-                                symbol_cache_survives_push_pop(solver),
-                                makeSMTLIBSolver)
-// Array fixtures absent for yices: they all use `mkArrayConst`, which Camada
-// emits as `((as const ...) ...)`. yices-smt2 rejects this syntax outright
-// ("undefined term: const"); native yices supports const-arrays via a
-// different C-API path, but there's no SMT-LIB-wire equivalent.
-CAMADA_YICES_SMTLIB_SHARED_TEST("uf_semantics", uf_semantics(solver),
-                                makeSMTLIBSolver)
-CAMADA_YICES_SMTLIB_SHARED_TEST("int_arithmetic_semantics",
-                                int_arithmetic_semantics(solver),
-                                makeSMTLIBSolver)
-CAMADA_YICES_SMTLIB_SHARED_TEST("real_arithmetic_semantics",
-                                real_arithmetic_semantics(solver),
-                                makeSMTLIBSolver)
-CAMADA_YICES_SMTLIB_SHARED_TEST("arith_division_semantics",
-                                arith_division_semantics(solver),
-                                makeSMTLIBSolver)
-CAMADA_YICES_SMTLIB_SHARED_TEST("arith_model_queries",
-                                arith_model_queries(solver), makeSMTLIBSolver)
-CAMADA_YICES_SMTLIB_SHARED_TEST("arith_conversion_semantics",
-                                arith_conversion_semantics(solver),
-                                makeSMTLIBSolver)
-CAMADA_YICES_SMTLIB_SHARED_TEST("fp_equal BVFP",
-                                fp_equal(solver, camada::FPEncoding::BV),
-                                makeSMTLIBSolver)
-// yices rejects (declare-datatypes ...), so tuples here must use the
-// Camada lowering (per-field BV/Bool symbols).
-CAMADA_YICES_SMTLIB_SHARED_TEST("tuple_semantics [Camada]",
-                                tuple_semantics(solver),
-                                makeSMTLIBSolverCamadaTuples)
-CAMADA_YICES_SMTLIB_SHARED_TEST("empty_tuple_semantics [Camada]",
-                                empty_tuple_semantics(solver),
-                                makeSMTLIBSolverCamadaTuples)
-
-CAMADA_YICES_SMTLIB_SHARED_TEST("int_bv_conversion_semantics",
-                                int_bv_conversion_semantics(solver),
-                                makeSMTLIBSolver)
-
-CAMADA_YICES_SMTLIB_SHARED_TEST("fxp_rounding_semantics",
-                                fxp_rounding_semantics(solver),
-                                makeSMTLIBSolver)
-CAMADA_YICES_SMTLIB_SHARED_TEST("fxp_model_and_constructs",
-                                fxp_model_and_constructs(solver),
-                                makeSMTLIBSolver)
-
-#undef CAMADA_YICES_SMTLIB_SHARED_TEST
-#endif // SOLVER_SMTLIB_ENABLED
-
 TEST_CASE("Yices feature capabilities", "[Yices]") {
   auto solver = camada::createYicesSolver();
   using camada::SolverFeature;
-  REQUIRE(solver->supports(SolverFeature::IntRealArithmetic));
+  REQUIRE(solver->getSolverKind() == camada::SolverKind::Yices);
+  // The default QF_AUFBV context has no arithmetic; see the creation-logic
+  // test below.
+  REQUIRE_FALSE(solver->supports(SolverFeature::IntRealArithmetic));
   REQUIRE_FALSE(solver->supports(SolverFeature::Quantifiers));
   REQUIRE(solver->supports(SolverFeature::UninterpretedFunctions));
   REQUIRE_FALSE(solver->supports(SolverFeature::NativeFloatingPoint));
   REQUIRE_FALSE(solver->supports(SolverFeature::NativeTuples));
   REQUIRE_FALSE(solver->supports(SolverFeature::NativeConstantArrays));
   REQUIRE(solver->supports(SolverFeature::UnsatAssumptions));
-#if defined(_WIN32)
-  REQUIRE_FALSE(solver->supports(SolverFeature::Timeouts));
-#else
   REQUIRE(solver->supports(SolverFeature::Timeouts));
-#endif
   REQUIRE(solver->supports(SolverFeature::ArrayModels));
+  REQUIRE(solver->supports(SolverFeature::Renew));
 }
 
-// Registered per backend rather than in tests(): the depth-5 shape
-// flattens to nested-array leaves, which STP's array theory lacks.
-TEST_CASE("Deep tuple/array nesting Yices test", "[Yices]") {
-  auto solver = camada::createYicesSolver();
-  tuple_array_deep_nesting(solver);
+// A Yices context holds only the theories its logic names, so Int/Real support
+// is a property of the logic the solver was created with. Each logic below was
+// checked against Yices itself: a real inequality asserts under the arithmetic
+// ones and is rejected ("the context does not support arithmetic") under the
+// others.
+TEST_CASE("Yices Int/Real support follows the creation logic", "[YICES]") {
+  const auto supportsArith = [](const char *Logic) {
+    camada::SolverConfig Cfg;
+    Cfg.Logic = Logic;
+    return camada::createYicesSolver(Cfg)->supports(
+        camada::SolverFeature::IntRealArithmetic);
+  };
+
+  REQUIRE_FALSE(camada::createYicesSolver()->supports(
+      camada::SolverFeature::IntRealArithmetic));
+  for (const char *Logic :
+       {"QF_AUFBV", "QF_BV", "QF_UF", "QF_UFBV", "QF_ABV", "QF_AX"}) {
+    CAPTURE(Logic);
+    REQUIRE_FALSE(supportsArith(Logic));
+  }
+  for (const char *Logic :
+       {"QF_LIA", "QF_LRA", "QF_IDL", "QF_RDL", "QF_UFLIA", "QF_UFLRA",
+        "QF_UFLIRA", "QF_UFBVLIA", "QF_AUFLIA", "QF_AUFLIRA", "ALL"}) {
+    CAPTURE(Logic);
+    REQUIRE(supportsArith(Logic));
+  }
+
+  // The capability is the context's, so it survives a reset.
+  camada::SolverConfig Cfg;
+  Cfg.Logic = "QF_UFLIA";
+  auto arith = camada::createYicesSolver(Cfg);
+  arith->reset();
+  REQUIRE(arith->supports(camada::SolverFeature::IntRealArithmetic));
+  (void)arith->mkIntSort();
 }
 
-// Registered per backend: nested constant arrays now lower lazily too,
-// so the per-leaf constant arrays of a tuple-array initializer can nest.
-TEST_CASE("Nested constant tuple arrays Yices test", "[Yices]") {
-  auto solver = camada::createYicesSolver();
-  tuple_array_const_nested(solver);
+// Without arithmetic in the context, asking for an Int or Real sort is
+// rejected where it is made, not at the first arithmetic assertion.
+TEST_CASE("Yices rejects a logic it does not accept", "[YICES]") {
+  for (const char *Logic : {"QF_FOO", "AUFLIA"}) {
+    camada::SolverConfig Cfg;
+    Cfg.Logic = Logic;
+    require_abort([&]() { (void)camada::createYicesSolver(Cfg); });
+  }
 }
 
-// Registered per backend, not in tests(): array_of(array_of(v)) needs a
-// nested array sort, which STP's BV-only array theory lacks.
-TEST_CASE("Nested constant arrays Yices test", "[Yices]") {
-  auto solver = camada::createYicesSolver();
-  nested_const_array_semantics(solver);
-  solver->reset();
-  nested_const_array_semantics(solver, camada::ConstArrayLowering::Lazy);
-  solver->reset();
-  nested_const_array_survives_pop(solver);
-  solver->reset();
-  nested_const_array_survives_pop(solver, camada::ConstArrayLowering::Lazy);
+TEST_CASE("Yices rejects Int/Real sorts without an arithmetic logic",
+          "[YICES]") {
+  auto yices = camada::createYicesSolver();
+  // Yices has the theory; the default QF_AUFBV context just leaves it off,
+  // so the message says how to turn it on rather than "not supported".
+  for (auto Make :
+       {&camada::SMTSolver::mkIntSort, &camada::SMTSolver::mkRealSort}) {
+    const std::string Message =
+        abort_message([&]() { (void)((*yices).*Make)(); });
+    REQUIRE(Message.find("disabled") != std::string::npos);
+    REQUIRE(Message.find("QF_AUFBV") != std::string::npos);
+  }
 }
 
-TEST_CASE("Foreign handle rejection YICES test", "[YICES]") {
-  auto a = camada::createYicesSolver();
-  auto b = camada::createYicesSolver();
-  foreign_handle_rejected(a, b);
+// Camada builds Yices with --enable-thread-safety: term and type creation
+// take a global lock, and separate contexts solve in parallel. Each thread
+// owns its solver and resets it every round, so symbol names are set and
+// cleared in the process-wide name table. No checkSatAssuming here: Yices
+// 2.8.0 reads its term table unlocked there (see docs/backends.md). Catch2
+// assertions are not thread-safe, so threads only count mismatches.
+TEST_CASE("Yices solvers run in parallel threads", "[YICES]") {
+  if (!yices_is_thread_safe())
+    SKIP("Yices was built without --enable-thread-safety");
+
+  constexpr unsigned Threads = 8, Rounds = 300;
+  std::atomic<unsigned> Mismatches{0};
+  std::vector<std::thread> Pool;
+  for (unsigned T = 0; T < Threads; ++T)
+    Pool.emplace_back([T, &Mismatches] {
+      auto yices = camada::createYicesSolver();
+      for (unsigned R = 0; R < Rounds; ++R) {
+        const int64_t Want = T * 1000 + R;
+        yices->reset();
+        auto x = yices->mkSymbol("x", yices->mkBVSort(32));
+        yices->addConstraint(
+            yices->mkEqual(yices->mkBVMul(x, yices->mkBVFromDec(3, 32)),
+                           yices->mkBVFromDec(3 * Want, 32)));
+        if (yices->check() != camada::CheckResult::SAT) {
+          ++Mismatches;
+          continue;
+        }
+        auto Got = yices->getBV(x);
+        if (!Got || Got.value() != Want)
+          ++Mismatches;
+      }
+    });
+  for (auto &Th : Pool)
+    Th.join();
+  REQUIRE(Mismatches.load() == 0);
+}
+
+// renew() makes the new context with the logic and configuration of the old
+// one, and keeps the symbol names, which outlive contexts in Yices.
+TEST_CASE("Yices renew keeps the logic and the names", "[YICES]") {
+  camada::SolverConfig Cfg;
+  Cfg.Logic = "QF_UFLIA";
+  auto yices = camada::createYicesSolver(Cfg);
+  auto x = yices->mkSymbol("renew_x", yices->mkIntSort());
+  yices->addConstraint(yices->mkArithGt(x, yices->mkInt(3)));
+  REQUIRE(yices->check() == camada::CheckResult::SAT);
+
+  yices->renew();
+  // The default QF_AUFBV context would reject arithmetic here.
+  yices->addConstraint(yices->mkEqual(x, yices->mkInt(2)));
+  REQUIRE(yices->check() == camada::CheckResult::SAT);
+  std::string Model;
+  yices->dumpModel(Model);
+  REQUIRE(Model.find("renew_x") != std::string::npos);
 }

@@ -52,7 +52,7 @@ if(PkgConfig_FOUND)
   foreach(_camada_bitwuzla_pkgconfig_path IN
           LISTS _camada_bitwuzla_pkgconfig_paths)
     if(EXISTS "${_camada_bitwuzla_pkgconfig_path}")
-      if(_camada_bitwuzla_saved_pkg_config_path)
+      if(NOT "$ENV{PKG_CONFIG_PATH}" STREQUAL "")
         set(ENV{PKG_CONFIG_PATH}
             "${_camada_bitwuzla_pkgconfig_path}:$ENV{PKG_CONFIG_PATH}")
       else()
@@ -61,6 +61,13 @@ if(PkgConfig_FOUND)
     endif()
   endforeach()
 
+  # pkg_check_modules caches its flags and each library path it resolves, and
+  # skips the query once it has run, so a tree configured before our GMP and
+  # MPFR existed kept linking the system ones.
+  unset(__pkg_config_checked_Bitwuzla CACHE)
+  foreach(_camada_bitwuzla_lib IN ITEMS gmp mpfr)
+    unset(pkgcfg_lib_Bitwuzla_${_camada_bitwuzla_lib} CACHE)
+  endforeach()
   pkg_check_modules(Bitwuzla QUIET IMPORTED_TARGET bitwuzla)
   if(TARGET PkgConfig::Bitwuzla)
     get_target_property(_camada_bitwuzla_imported_includes PkgConfig::Bitwuzla
@@ -86,7 +93,7 @@ if(NOT Bitwuzla_FOUND AND _camada_download_bitwuzla)
     foreach(_camada_bitwuzla_pkgconfig_path IN
             LISTS _camada_bitwuzla_pkgconfig_paths)
       if(EXISTS "${_camada_bitwuzla_pkgconfig_path}")
-        if(_camada_bitwuzla_saved_pkg_config_path)
+        if(NOT "$ENV{PKG_CONFIG_PATH}" STREQUAL "")
           set(ENV{PKG_CONFIG_PATH}
               "${_camada_bitwuzla_pkgconfig_path}:$ENV{PKG_CONFIG_PATH}")
         else()

@@ -1,3 +1,5 @@
+#pragma once
+
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -35,6 +37,29 @@ inline void tuple_semantics(const camada::SMTSolverRef &solver) {
   REQUIRE(bv_res);
   REQUIRE(b_res.value());
   REQUIRE(bv_res.value() == 42);
+}
+
+// Two tuple sorts under one symbol name are two symbols. The lowering names
+// each field after the tuple, so without telling the sorts apart both tuples
+// shared a first field and these constraints contradicted each other.
+inline void
+tuple_symbol_name_reuse_across_sorts(const camada::SMTSolverRef &solver) {
+  auto bv8 = solver->mkBVSort(8);
+  auto t1 = solver->mkSymbol("t", solver->mkTupleSort({bv8, bv8}));
+  auto t2 =
+      solver->mkSymbol("t", solver->mkTupleSort({bv8, solver->mkBoolSort()}));
+  auto first1 = solver->mkTupleSelect(t1, 0);
+  auto first2 = solver->mkTupleSelect(t2, 0);
+  solver->addConstraint(solver->mkEqual(first1, solver->mkBVFromDec(1, 8)));
+  solver->addConstraint(solver->mkEqual(first2, solver->mkBVFromDec(2, 8)));
+  solver->addConstraint(solver->mkTupleSelect(t2, 1));
+  REQUIRE(solver->check() == camada::CheckResult::SAT);
+  auto Got1 = solver->getBV(first1);
+  auto Got2 = solver->getBV(first2);
+  REQUIRE(Got1);
+  REQUIRE(Got2);
+  REQUIRE(Got1.value() == 1);
+  REQUIRE(Got2.value() == 2);
 }
 
 // Bool + BV + Int — only run against backends with Int support
@@ -109,6 +134,46 @@ inline void tuple_with_array_field(const camada::SMTSolverRef &solver) {
 // to the original except at one field. Bool + BV only, like
 // tuple_semantics, so every backend (native datatypes and the Camada
 // per-field lowering) runs it.
+// Selecting a BV rounding-mode field for the first time after a check
+// used to declare its symbol then, and the validity axiom that came with
+// it dropped the model.
+inline void tuple_bvrm_field_model(const camada::SMTSolverRef &solver) {
+  auto t = solver->mkSymbol(
+      "rmt", solver->mkTupleSort({solver->mkRMSort(camada::FPEncoding::BV),
+                                  solver->mkBVSort(8)}));
+  auto f1 = solver->mkTupleSelect(t, 1);
+  solver->addConstraint(solver->mkEqual(f1, solver->mkBVFromDec(7, 8)));
+  REQUIRE(solver->check() == camada::CheckResult::SAT);
+  REQUIRE(solver->getRM(solver->mkTupleSelect(t, 0)));
+  auto v = solver->getBV(f1);
+  REQUIRE(v);
+  REQUIRE(v.value() == 7);
+}
+
+// Tuple selects through ite used to recurse once per level, overflowing
+// the stack at about 17.5k levels, and with no memo a DAG of shared
+// branches took exponential time.
+inline void tuple_deep_ite_select(const camada::SMTSolverRef &solver) {
+  auto bv8 = solver->mkBVSort(8);
+  auto ts = solver->mkTupleSort({bv8, bv8});
+  auto c = solver->mkSymbol("deep_c", solver->mkBoolSort());
+  auto t = solver->mkSymbol("deep_t", ts);
+  for (int I = 0; I < 20000; ++I)
+    t = solver->mkIte(c, t,
+                      solver->mkTuple({solver->mkBVFromDec(I % 256, 8),
+                                       solver->mkBVFromDec(0, 8)}));
+  REQUIRE(solver->mkTupleSelect(t, 0)->Sort == bv8);
+
+  auto d = solver->mkSymbol("deep_d", solver->mkBoolSort());
+  auto x = solver->mkSymbol("deep_x", ts), y = solver->mkSymbol("deep_y", ts);
+  for (int I = 0; I < 24; ++I) {
+    auto nx = solver->mkIte(c, x, y);
+    y = solver->mkIte(d, y, x);
+    x = nx;
+  }
+  REQUIRE(solver->mkTupleSelect(x, 1)->Sort == bv8);
+}
+
 inline void tuple_update_semantics(const camada::SMTSolverRef &solver) {
   auto boolSort = solver->mkBoolSort();
   auto bv8Sort = solver->mkBVSort(8);
@@ -431,12 +496,14 @@ inline void tuple_array_const(
 // initializers of the outer one. Registered per backend: lazily lowered
 // constant arrays cannot nest (bitwuzla/yices/stp abort), so this runs
 // only where constant arrays are native.
-inline void tuple_array_const_nested(const camada::SMTSolverRef &solver) {
+inline void tuple_array_const_nested(
+    const camada::SMTSolverRef &solver,
+    camada::ConstArrayLowering Lowering = camada::ConstArrayLowering::Auto) {
   auto bv4 = solver->mkBVSort(4);
   auto init =
       solver->mkTuple({solver->mkBool(true), solver->mkBVFromDec(5, 8)});
-  auto innerConst = solver->mkArrayConst(bv4, init);
-  auto outerConst = solver->mkArrayConst(bv4, innerConst);
+  auto innerConst = solver->mkArrayConst(bv4, init, Lowering);
+  auto outerConst = solver->mkArrayConst(bv4, innerConst, Lowering);
 
   auto i = solver->mkSymbol("i", bv4);
   auto j = solver->mkSymbol("j", bv4);

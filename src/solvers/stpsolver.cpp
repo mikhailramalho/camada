@@ -26,7 +26,6 @@
 #include "../camadaerrors.h"
 
 #include <algorithm>
-#include <cstdio>
 #include <cstdlib>
 #include <limits>
 
@@ -45,12 +44,6 @@ unsigned STPSort::getWidthFromSolver() const {
   return STP::vc_getValueSize(Context, Sort);
 }
 
-void STPSort::dump() const {
-  std::string Out;
-  dump(Out);
-  std::fprintf(stderr, "%s", Out.c_str());
-}
-
 void STPSort::dump(std::string &Out) const {
   char *s = STP::typeString(Sort);
   Out = s;
@@ -65,12 +58,6 @@ bool STPExpr::equal_to(SMTExpr const &Other) const {
           STP::getExprID(static_cast<const STPExpr &>(Other).Expr));
 }
 
-void STPExpr::dump() const {
-  std::string Out;
-  dump(Out);
-  std::fprintf(stderr, "%s", Out.c_str());
-}
-
 void STPExpr::dump(std::string &Out) const {
   char *s = STP::exprString(Expr);
   Out = s;
@@ -79,13 +66,14 @@ void STPExpr::dump(std::string &Out) const {
 }
 
 STPSolver::STPSolver(const SolverConfig &Config)
-    : SMTSolverImpl(Config), Context(STP::vc_createValidityChecker()) {
+    : SMTSolverImpl(Config, SMTBackendKind::STP),
+      Context(STP::vc_createValidityChecker()) {
   STP::vc_registerErrorHandler(STPErrorHandler);
   initializeCommonSingletons();
 }
 
 STPSolver::STPSolver(STP::VC C, const SolverConfig &Config)
-    : SMTSolverImpl(Config), Context(C) {
+    : SMTSolverImpl(Config, SMTBackendKind::STP), Context(C) {
   STP::vc_registerErrorHandler(STPErrorHandler);
   initializeCommonSingletons();
 }
@@ -546,29 +534,8 @@ SMTResult<std::string> STPSolver::getBVInBinImpl(const SMTExprRef &Exp) {
 
 SMTResult<SMTExprRef> STPSolver::getArrayElementImpl(const SMTExprRef &Array,
                                                      const SMTExprRef &Index) {
-  const SMTExprRef &sel = mkArraySelect(Array, Index);
-
-  const SMTSortRef &elementSort = Array->Sort->getElementSort();
-  if (elementSort->isBoolSort()) {
-    SMTResult<bool> result = getBool(sel);
-    if (!result)
-      return result.error();
-    return mkBool(result.value());
-  }
-
-  if (elementSort->isBVSort()) {
-    SMTResult<std::string> result = getBVInBin(sel);
-    if (!result)
-      return result.error();
-    return SMTSolverImpl::mkBVFromBin(result.value());
-  }
-
-  fatalErrorIf(!elementSort->isFPSort(), "Unknown STP array element type");
-  SMTResult<std::string> result = getFPInBin(sel);
-  if (!result)
-    return result.error();
-  return SMTSolverImpl::mkFPFromBin(
-      result.value(), elementSort->getFPExponentWidth(), FPEncoding::BV);
+  return getArrayElementByModelValue(Array, Index,
+                                     "Unknown STP array element type");
 }
 
 SMTExprRef STPSolver::mkBoolImpl(const bool b) {
@@ -656,6 +623,7 @@ void STPSolver::resetImpl() {
     STP::vc_Destroy(Context);
   Context = STP::vc_createValidityChecker();
   STP::vc_registerErrorHandler(STPErrorHandler);
+  configureValidityChecker(Context);
 }
 
 void STPSolver::pushImpl(unsigned nscopes) {
@@ -687,8 +655,19 @@ void STPSolver::dumpModelImpl(std::string &Out) {
   unsigned long len;
   STP::vc_printCounterExampleToBuffer(Context, &buf, &len);
   Out = buf;
-  Out += "\n";
   free(buf);
+  // STP always wraps its output in a BEGIN/END banner, so a model with
+  // nothing to report still comes back as 45 bytes of framing. The common
+  // layer's contract is that an empty dump means no model, and a caller
+  // branching on emptiness could never see that here otherwise.
+  const std::size_t Begin = Out.find('\n');
+  const std::size_t End = Out.rfind("COUNTEREXAMPLE END");
+  if (Begin != std::string::npos && End != std::string::npos && Begin < End &&
+      Out.find_first_not_of(" \t\n\r", Begin) == End) {
+    Out.clear();
+    return;
+  }
+  Out += "\n";
 }
 
 } // namespace camada

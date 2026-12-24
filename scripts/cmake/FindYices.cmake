@@ -9,10 +9,12 @@ function(check_yices_version yices_include yices_lib)
   if(_camada_yices_probe_gmp)
     list(APPEND _camada_yices_probe_libs "${_camada_yices_probe_gmp}")
   endif()
+  # find_library caches, so the result outlives this function unless released.
+  unset(_camada_yices_probe_gmp CACHE)
 
   try_run(
-    YICES_RETURNCODE YICES_COMPILED ${CMAKE_BINARY_DIR}
-    ${CMAKE_SOURCE_DIR}/scripts/cmake/try_yices.cpp
+    YICES_RETURNCODE YICES_COMPILED ${PROJECT_BINARY_DIR}
+    ${PROJECT_SOURCE_DIR}/scripts/cmake/try_yices.cpp
     COMPILE_DEFINITIONS -I"${yices_include}" LINK_LIBRARIES -L${yices_lib_path}
                         ${_camada_yices_probe_libs}
     RUN_OUTPUT_VARIABLE SRC_OUTPUT)
@@ -115,17 +117,14 @@ if(_camada_download_yices
   endif()
 endif()
 
-# Hack needed for Ubuntu, since it is not linking with static libs from system
-if(DEFINED GMP_DIR)
-  find_library(
-    LIBGMP_CUSTOM gmp
-    NAMES libgmp.a
-    PATHS ${GMP_DIR}
-    PATH_SUFFIXES lib
-    NO_DEFAULT_PATH)
-  message(STATUS "Custom gmp for yices found: ${LIBGMP_CUSTOM}")
-  list(APPEND CAMADA_YICES_LIB "${LIBGMP_CUSTOM}")
-endif()
+# Yices is built against GMP and its archive carries undefined __gmpz_*/__gmpq_*
+# references, so the link interface has to name it. camada_gmp_library gives the
+# one archive every backend shares and stages it if it is not built yet, which
+# also settles the case of Yices being the only enabled backend: an earlier
+# version guarded this on GMP_DIR, a variable nothing in the tree ever set, and
+# that build failed with undefined __gmpq_clear and friends.
+camada_gmp_library(_camada_yices_gmp)
+list(APPEND CAMADA_YICES_LIB "${_camada_yices_gmp}")
 
 # handle the QUIETLY and REQUIRED arguments and set YICES_FOUND to TRUE if all
 # listed variables are TRUE

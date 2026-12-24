@@ -48,8 +48,8 @@ public:
 
   unsigned getWidthFromSolver() const override;
 
-  void dump() const override;
   void dump(std::string &Out) const override;
+  using SMTSort::dump;
 }; // end class STPSort
 
 /// Wrapper for STP expressions. The underlying STP term nodes are owned by
@@ -68,18 +68,28 @@ public:
   /// Comparison of Expr equality, not model equivalence.
   bool equal_to(SMTExpr const &Other) const override;
 
-  void dump() const override;
   void dump(std::string &Out) const override;
+  using SMTExpr::dump;
 }; // end class STPExpr
 
 class STPSolver : public SMTSolverImpl {
 public:
   explicit STPSolver(const SolverConfig &Config = {});
+  /// Takes ownership of a caller-built checker. It lasts until the first
+  /// reset(), which replaces it with a fresh one; configure every checker
+  /// through configureValidityChecker() to keep the settings across resets.
   explicit STPSolver(STP::VC C, const SolverConfig &Config = {});
   ~STPSolver() override;
 
 protected:
   STP::VC context() const { return Context; }
+
+  /// Called on every checker reset() creates, so settings made here (for
+  /// example through STP::vc_setFlags) survive a reset. A subclass is not
+  /// constructed yet while the base constructor makes the first checker, so
+  /// it has to call reset() from its own constructor to have the override
+  /// applied.
+  virtual void configureValidityChecker(STP::VC) {}
 
   void addConstraintImpl(const SMTExprRef &Exp) override;
 
@@ -245,6 +255,7 @@ protected:
   void popImpl(unsigned nscopes) override;
 
   std::string getSolverNameAndVersion() const override;
+  SolverKind getSolverKind() const override { return SolverKind::STP; }
 
   void dumpImpl(std::string &Out) override;
 

@@ -21,10 +21,12 @@
 
 #include "smtlibsolver.h"
 #include "../camadaerrors.h"
+#include "../core/camadadecimal.h"
 
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <climits>
 #include <csignal>
 #include <cstdio>
@@ -183,12 +185,6 @@ unsigned SMTLIBSort::getWidthFromSolver() const {
   return getStoredWidth();
 }
 
-void SMTLIBSort::dump() const {
-  std::string Out;
-  dump(Out);
-  std::fprintf(stderr, "%s", Out.c_str());
-}
-
 void SMTLIBSort::dump(std::string &Out) const {
   Out = Sort;
   Out += "\n";
@@ -206,12 +202,6 @@ bool SMTLIBExpr::equal_to(SMTExpr const &Other) const {
         !(*Expr.Args[I] == *O.Expr.Args[I]))
       return false;
   return true;
-}
-
-void SMTLIBExpr::dump() const {
-  std::string Out;
-  dump(Out);
-  std::fprintf(stderr, "%s", Out.c_str());
 }
 
 void SMTLIBExpr::dump(std::string &Out) const {
@@ -232,7 +222,10 @@ FileEmitter::FileEmitter(const std::string &Path) {
     return;
   }
   Out = std::fopen(Path.c_str(), "w");
-  fatalErrorIf(Out == nullptr, "FileEmitter could not open output file");
+  if (Out == nullptr) {
+    OpenError = "could not open the SMT-LIB output file: " + Path;
+    return;
+  }
   OwnsHandle = true;
 }
 
@@ -267,15 +260,33 @@ namespace {
 //
 // Returns the empty string on EOF.
 std::string readOneSmtlibResponse(std::FILE *In) {
-  fatalErrorIf(!In, "ProcessEmitter::readResponse: stream is null");
+  // No read side is the same as EOF, which is how readResponseWithin
+  // already treats it: a write-only emitter has nothing to report, and a
+  // consumer that reaches this through a dead child should see the empty
+  // response its callers already handle rather than lose the process.
+  if (!In)
+    return {};
 
-  // Skip leading whitespace.
+  // Skip leading whitespace and comments. SMT-LIB 2.6 §3.1 allows a `;`
+  // comment through end-of-line anywhere in the solver's output, and
+  // solvers do emit banner or warning lines; returning ";" as a token
+  // would desynchronize every later reply.
   int C;
-  do {
+  for (;;) {
     C = std::fgetc(In);
     if (C == EOF)
       return {};
-  } while (C == ' ' || C == '\t' || C == '\n' || C == '\r');
+    if (C == ' ' || C == '\t' || C == '\n' || C == '\r')
+      continue;
+    if (C == ';') {
+      while ((C = std::fgetc(In)) != EOF && C != '\n' && C != '\r') {
+      }
+      if (C == EOF)
+        return {};
+      continue;
+    }
+    break;
+  }
 
   std::string Out;
   if (C != '(') {
@@ -306,6 +317,20 @@ std::string readOneSmtlibResponse(std::FILE *In) {
     if (InString) {
       if (Ch == '"')
         InString = false;
+      continue;
+    }
+    if (Ch == ';') {
+      // A comment runs to end-of-line and its text is not syntax: a `(` or
+      // `)` inside one would unbalance Depth. An unmatched `(` then blocks
+      // this loop forever, since readResponse has no timeout, while a `)`
+      // truncates the reply and shifts every later get-value answer onto
+      // the wrong expression. The child's stderr shares this pipe, so
+      // solver warnings do arrive mid-response.
+      while ((C = std::fgetc(In)) != EOF && C != '\n' && C != '\r')
+        Out.push_back(static_cast<char>(C));
+      if (C == EOF)
+        return Out;
+      Out.push_back(static_cast<char>(C));
       continue;
     }
     if (Ch == '|')
@@ -464,21 +489,38 @@ inline void closeFdsAboveStderr([[maybe_unused]] int MaxFd) {
 //     sysconf. In a multithreaded host the child inherits only the forking
 //     thread; any libc lock held by another thread at fork would deadlock
 //     the child if we touched the corresponding subsystem.
+// Returns the child pid, or -1 with Error set. Running out of descriptors or
+// process slots is an environment failure the caller can act on, so it is
+// reported rather than aborted -- see createSMTLIBSolver.
 template <typename ExecInChild>
-long forkAndWire(std::FILE *&In, std::FILE *&Out, ExecInChild ExecInChildFn) {
+long forkAndWire(std::FILE *&In, std::FILE *&Out, ExecInChild ExecInChildFn,
+                 std::string &Error) {
   int InPipe[2];  // child stdout -> parent reads
   int OutPipe[2]; // parent writes -> child stdin
-  fatalErrorIf(openPipeCloexec(InPipe) != 0,
-               "ProcessEmitter: failed to open pipe");
-  fatalErrorIf(openPipeCloexec(OutPipe) != 0,
-               "ProcessEmitter: failed to open pipe");
+  if (openPipeCloexec(InPipe) != 0) {
+    Error = "failed to open a pipe to the child solver";
+    return -1;
+  }
+  if (openPipeCloexec(OutPipe) != 0) {
+    ::close(InPipe[0]);
+    ::close(InPipe[1]);
+    Error = "failed to open a pipe to the child solver";
+    return -1;
+  }
 
   // Compute the fd-table limit BEFORE fork; the child must not call
   // sysconf() in its post-fork pre-exec window.
   const int MaxFd = computeFdLimitForChild();
 
   pid_t Child = ::fork();
-  fatalErrorIf(Child < 0, "ProcessEmitter: fork() failed");
+  if (Child < 0) {
+    ::close(InPipe[0]);
+    ::close(InPipe[1]);
+    ::close(OutPipe[0]);
+    ::close(OutPipe[1]);
+    Error = "failed to fork the child solver process";
+    return -1;
+  }
 
   if (Child == 0) {
     // Child: move every pipe endpoint we'll use to fd >= 3 first, so the
@@ -567,8 +609,11 @@ ProcessEmitter::ProcessEmitter(const std::vector<std::string> &Argv) {
   ArgvPtrs.push_back(nullptr);
 
   ensureSigpipeIgnored();
-  Pid = forkAndWire(In, Out,
-                    [&ArgvPtrs]() { ::execvp(ArgvPtrs[0], ArgvPtrs.data()); });
+  Pid = forkAndWire(
+      In, Out, [&ArgvPtrs]() { ::execvp(ArgvPtrs[0], ArgvPtrs.data()); },
+      SpawnError);
+  if (Pid < 0)
+    return;
 }
 
 ProcessEmitter::~ProcessEmitter() noexcept {
@@ -579,7 +624,11 @@ ProcessEmitter::~ProcessEmitter() noexcept {
   if (Pid > 0) {
     ::kill(static_cast<pid_t>(Pid), SIGTERM);
     int Status = 0;
-    ::waitpid(static_cast<pid_t>(Pid), &Status, 0);
+    // Retry on EINTR so the child is actually reaped rather than left a
+    // zombie for the lifetime of the host process.
+    while (::waitpid(static_cast<pid_t>(Pid), &Status, 0) < 0 &&
+           errno == EINTR) {
+    }
   }
 }
 
@@ -696,39 +745,59 @@ const std::string &textOf(const SMTSortRef &S) {
 
 } // namespace
 
+std::string SMTLIBSolver::setupError() const {
+  if (File && !File->openError().empty())
+    return File->openError();
+  if (Proc && !Proc->spawnError().empty())
+    return Proc->spawnError();
+  return PreambleError;
+}
+
 SMTLIBSolver::SMTLIBSolver(const std::string &OutputPath,
                            const SolverConfig &Config)
-    : SMTSolverImpl(Config), File(std::make_unique<FileEmitter>(OutputPath)) {
+    : SMTSolverImpl(Config, SMTBackendKind::SMTLIB),
+      File(std::make_unique<FileEmitter>(OutputPath)) {
   // The base sets arrayMode() before the singletons are built: constant
-  // tracking (AckBVConstBits) must cover the cached small bit-vectors.
-  emitPreamble();
+  // tracking (AckBVConstBits) must cover the cached small bit-vectors. They
+  // are pure terms, so a half-built solver gets them too and keeps the
+  // invariants every other solver has.
   initializeCommonSingletons();
+  if (!setupError().empty())
+    return; // half-built; createSMTLIBSolver reports and discards it
+  emitPreamble();
 }
 
 SMTLIBSolver::SMTLIBSolver(SMTLIBProcessTag,
                            const std::vector<std::string> &Argv,
                            const SolverConfig &Config)
-    : SMTSolverImpl(Config), Proc(std::make_unique<ProcessEmitter>(Argv)) {
-  emitPreamble();
+    : SMTSolverImpl(Config, SMTBackendKind::SMTLIB),
+      Proc(std::make_unique<ProcessEmitter>(Argv)) {
   initializeCommonSingletons();
+  if (!setupError().empty())
+    return; // half-built; createSMTLIBSolver reports and discards it
+  emitPreamble();
 }
 
 SMTLIBSolver::SMTLIBSolver(SMTLIBProcessTag,
                            const std::vector<std::string> &Argv,
                            const std::string &OutputPath,
                            const SolverConfig &Config)
-    : SMTSolverImpl(Config), File(std::make_unique<FileEmitter>(OutputPath)),
+    : SMTSolverImpl(Config, SMTBackendKind::SMTLIB),
+      File(std::make_unique<FileEmitter>(OutputPath)),
       Proc(std::make_unique<ProcessEmitter>(Argv)) {
-  emitPreamble();
   initializeCommonSingletons();
+  if (!setupError().empty())
+    return; // half-built; createSMTLIBSolver reports and discards it
+  emitPreamble();
 }
 
 SMTLIBSolver::SMTLIBSolver(SMTLIBOneShotTag, const std::string &FormulaPath,
                            const std::string &ShellCmd,
                            const std::vector<std::string> &ModelArgv,
                            PgidCallback OnSpawn, const SolverConfig &Config)
-    : SMTSolverImpl(Config), OneShotMode(true), OneShotFormulaPath(FormulaPath),
-      OneShotShellCmd(ShellCmd), OneShotOnSpawn(std::move(OnSpawn)),
+    : SMTSolverImpl(Config, SMTBackendKind::SMTLIB), OneShotMode(true),
+      OneShotFormulaPath(FormulaPath), OneShotShellCmd(ShellCmd),
+      OneShotOnSpawn(std::move(OnSpawn)),
       File(std::make_unique<FileEmitter>(FormulaPath)),
       Proc(ModelArgv.empty() ? nullptr
                              : std::make_unique<ProcessEmitter>(ModelArgv)) {
@@ -794,10 +863,23 @@ CheckResult SMTLIBSolver::runOneShotCommand() {
   // Spawn the command in its own process group so the caller's
   // signal/timeout exit paths can kill the whole subtree (a wrapper shell
   // and any further children, e.g. an mpirun job) with one killpg.
+  // A host out of descriptors or process slots is a recoverable condition,
+  // not a caller mistake: report UNKNOWN with the reason rather than
+  // killing a long-running consumer that could retry or fall back.
   int Fds[2];
-  fatalErrorIf(::pipe(Fds) != 0, "SMTLIBSolver: one-shot pipe() failed");
+  if (::pipe(Fds) != 0) {
+    Diags.ExitStatus = "one-shot pipe() failed";
+    noteUnknownReason(UnknownReason::BackendError);
+    return CheckResult::UNKNOWN;
+  }
   const ::pid_t Pid = ::fork();
-  fatalErrorIf(Pid < 0, "SMTLIBSolver: one-shot fork() failed");
+  if (Pid < 0) {
+    ::close(Fds[0]);
+    ::close(Fds[1]);
+    Diags.ExitStatus = "one-shot fork() failed";
+    noteUnknownReason(UnknownReason::BackendError);
+    return CheckResult::UNKNOWN;
+  }
   if (Pid == 0) {
     ::setpgid(0, 0); // become leader of a new group; pgid == pid
     ::close(Fds[0]);
@@ -819,7 +901,12 @@ CheckResult SMTLIBSolver::runOneShotCommand() {
     OneShotOnSpawn(static_cast<long>(Pid));
 
   std::FILE *ChildOut = ::fdopen(Fds[0], "r");
-  fatalErrorIf(ChildOut == nullptr, "SMTLIBSolver: one-shot fdopen() failed");
+  if (ChildOut == nullptr) {
+    ::close(Fds[0]);
+    Diags.ExitStatus = "one-shot fdopen() failed";
+    noteUnknownReason(UnknownReason::BackendError);
+    return CheckResult::UNKNOWN;
+  }
 
   // Scan the output for verdict lines; the LAST one wins. Keep a tail of
   // the output for the caller's diagnostics.
@@ -844,7 +931,12 @@ CheckResult SMTLIBSolver::runOneShotCommand() {
   }
   std::fclose(ChildOut);
   int Status = 0;
-  ::waitpid(Pid, &Status, 0);
+  // Retry on EINTR: a host signal handler without SA_RESTART (a wall-clock
+  // watchdog, say) would otherwise leave Status at 0, so the WIFSIGNALED
+  // guard below could not tell a crashed solver from a clean exit and would
+  // promote a truncated run's verdict to a trusted answer.
+  while (::waitpid(Pid, &Status, 0) < 0 && errno == EINTR) {
+  }
 
   Diags.ExitStatus = describeExitStatus(Status);
   for (const std::string &Line : Tail) {
@@ -1006,11 +1098,12 @@ void SMTLIBSolver::emitPreamble() {
         Proc.reset();
     } else {
       const std::string Resp = Proc->readResponse();
-      fatalErrorIf(Resp != "success",
-                   ("SMTLIBSolver: child solver rejected the caller-chosen "
-                    "(set-logic " +
-                    logic() + "): " + Resp)
-                       .c_str());
+      if (Resp != "success") {
+        PreambleError = "child solver rejected the caller-chosen "
+                        "(set-logic " +
+                        logic() + "): " + Resp;
+        return;
+      }
     }
     if (File)
       File->emitRaw("(set-logic " + logic() + ")\n");
@@ -1047,11 +1140,12 @@ void SMTLIBSolver::emitPreamble() {
       Proc->emitRaw("(set-logic QF_AUFBV)\n");
       Proc->flush();
       std::string Resp = Proc->readResponse();
-      fatalErrorIf(Resp != "success",
-                   ("SMTLIBSolver: child solver rejected both (set-logic ALL) "
-                    "and (set-logic QF_AUFBV): " +
-                    Resp)
-                       .c_str());
+      if (Resp != "success") {
+        PreambleError = "child solver rejected both (set-logic ALL) and "
+                        "(set-logic QF_AUFBV): " +
+                        Resp;
+        return;
+      }
     }
     if (File)
       File->emitRaw("(set-logic " + Logic + ")\n");
@@ -1370,6 +1464,22 @@ SMTExprRef SMTLIBSolver::mkSymbolImpl(const std::string &Name,
     emitLine("(declare-fun " + Quoted + " () " + textOf(Sort) + ")");
   }
   return makeSMTLIBExpr(SMTExprKind::Symbol, Sort, std::move(Quoted));
+}
+
+bool SMTLIBSolver::nativeConstArrayAccepts(const SMTExprRef &InitValue) const {
+  switch (InitValue->getKind()) {
+  case SMTExprKind::BoolConst:
+  case SMTExprKind::IntConst:
+  case SMTExprKind::RealConst:
+  case SMTExprKind::BVConst:
+  case SMTExprKind::FPConst:
+  case SMTExprKind::RMConst:
+  case SMTExprKind::FXPConst:
+  case SMTExprKind::ArrayConst:
+    return true;
+  default:
+    return false;
+  }
 }
 
 SMTExprRef SMTLIBSolver::mkArrayConstImpl(const SMTSortRef &IndexSort,
@@ -1907,35 +2017,74 @@ std::string extractValueFromGetValue(const std::string &Resp) {
   return Resp.substr(Start, End - Start);
 }
 
+// Value of one hex digit, or -1 when the character is not one.
+int hexDigitValue(char C) {
+  if (C >= '0' && C <= '9')
+    return C - '0';
+  if (C >= 'a' && C <= 'f')
+    return 10 + (C - 'a');
+  if (C >= 'A' && C <= 'F')
+    return 10 + (C - 'A');
+  return -1;
+}
+
+// Append a hex digit's four bits, most significant first.
+void appendNibbleBits(std::string &Bits, int Nibble) {
+  for (int B = 3; B >= 0; --B)
+    Bits.push_back(((Nibble >> B) & 1) ? '1' : '0');
+}
+
+// Force a binary string to exactly Width bits: hex literals arrive rounded up
+// to a nibble boundary, so the high bits are dropped rather than the low ones.
+void normalizeToWidth(std::string &Bits, unsigned Width) {
+  if (Bits.size() > Width)
+    Bits.erase(0, Bits.size() - Width);
+  else if (Bits.size() < Width)
+    Bits.insert(0, Width - Bits.size(), '0');
+}
+
+// Defined below in this same anonymous namespace.
+std::string trimWS(const std::string &S);
+
 // Convert an SMT-LIB BV value literal into a binary string (no `#b` prefix).
 // Handles `#b...`, `#x...`, and `(_ bv<n> <w>)` forms. Returns empty on
 // failure.
 std::string bvValueToBinary(const std::string &Value, unsigned Width) {
-  if (Value.size() >= 2 && Value[0] == '#' && Value[1] == 'b')
-    return Value.substr(2);
+  if (Value.size() >= 2 && Value[0] == '#' && Value[1] == 'b') {
+    // Validate before normalizing: the caller uses an empty return as its
+    // only "unparseable reply" signal, and padding a truncated or malformed
+    // body to Width would turn a dead child into a fabricated zero.
+    std::string Bits = Value.substr(2);
+    if (Bits.empty())
+      return {};
+    for (char C : Bits)
+      if (C != '0' && C != '1')
+        return {};
+    // A binary literal states its width exactly, so more bits than the sort
+    // holds is a desynchronized reply, not something to narrow: truncating
+    // turned a 32-bit answer to an 8-bit query into a confident 5. (The #x
+    // branch below may legitimately be wider, since hex rounds up to a
+    // nibble.)
+    if (Bits.size() > Width)
+      return {};
+    normalizeToWidth(Bits, Width);
+    return Bits;
+  }
   if (Value.size() >= 2 && Value[0] == '#' && Value[1] == 'x') {
-    // Hex: each digit -> 4 bits.
+    // Hex: each digit -> 4 bits. An empty body is a truncated reply, not a
+    // zero: without this the normalization below pads it to a full-width
+    // zero and the caller's empty-string error signal never fires.
+    if (Value.size() == 2)
+      return {};
     std::string Bits;
     Bits.reserve((Value.size() - 2) * 4);
     for (std::size_t I = 2; I < Value.size(); ++I) {
-      char C = Value[I];
-      int N = 0;
-      if (C >= '0' && C <= '9')
-        N = C - '0';
-      else if (C >= 'a' && C <= 'f')
-        N = 10 + (C - 'a');
-      else if (C >= 'A' && C <= 'F')
-        N = 10 + (C - 'A');
-      else
+      const int N = hexDigitValue(Value[I]);
+      if (N < 0)
         return {};
-      for (int B = 3; B >= 0; --B)
-        Bits.push_back(((N >> B) & 1) ? '1' : '0');
+      appendNibbleBits(Bits, N);
     }
-    // Trim leading zeros to fit the expected width if needed.
-    if (Bits.size() > Width)
-      Bits = Bits.substr(Bits.size() - Width);
-    while (Bits.size() < Width)
-      Bits.insert(Bits.begin(), '0');
+    normalizeToWidth(Bits, Width);
     return Bits;
   }
   // (_ bv<n> <w>): parse the decimal value and convert.
@@ -1950,6 +2099,23 @@ std::string bvValueToBinary(const std::string &Value, unsigned Width) {
     for (char C : Decimal)
       if (C < '0' || C > '9')
         return {};
+    // Validate the declared width too, like the #b and #x branches
+    // validate their bodies: it is dropped otherwise, so a reply for a
+    // different sort, or one truncated before the closing paren, was
+    // accepted and padded into a confident wrong value.
+    if (Value.empty() || Value.back() != ')')
+      return {};
+    // Trim: SMT-LIB allows whitespace around the tokens, so `(_ bv5 8 )`
+    // is as legal as `(_ bv5 8)` and master accepted both.
+    const std::string Declared =
+        trimWS(Value.substr(End + 1, Value.size() - End - 2));
+    if (Declared.empty())
+      return {};
+    for (char C : Declared)
+      if (C < '0' || C > '9')
+        return {};
+    if (Declared != std::to_string(Width))
+      return {};
     // Repeated long-division by 2 over the decimal string, reading the
     // remainders out from least to most significant. This works at any width
     // without pulling in big-integer libraries.
@@ -1972,8 +2138,15 @@ std::string bvValueToBinary(const std::string &Value, unsigned Width) {
       if (!NonZero)
         break;
     }
-    if (Bits.size() > Width)
-      Bits.resize(Width); // truncate high bits beyond declared width
+    // A value needing more bits than the sort holds is a protocol error,
+    // not something to silently narrow: truncating turned (_ bv999 8) into
+    // a confident 11100111.
+    if (Bits.size() > Width) {
+      for (std::size_t I = Width; I < Bits.size(); ++I)
+        if (Bits[I] != '0')
+          return {};
+      Bits.resize(Width);
+    }
     while (Bits.size() < Width)
       Bits.push_back('0');
     std::reverse(Bits.begin(), Bits.end());
@@ -2007,27 +2180,22 @@ std::size_t parseBVLiteralAppend(const std::string &S, std::size_t I,
   } else if (S[I + 1] == 'x') {
     I += 2;
     while (I < S.size()) {
-      char C = S[I];
-      int N = 0;
-      if (C >= '0' && C <= '9')
-        N = C - '0';
-      else if (C >= 'a' && C <= 'f')
-        N = 10 + (C - 'a');
-      else if (C >= 'A' && C <= 'F')
-        N = 10 + (C - 'A');
-      else
-        break;
-      for (int B = 3; B >= 0; --B)
-        Bits.push_back(((N >> B) & 1) ? '1' : '0');
+      const int N = hexDigitValue(S[I]);
+      if (N < 0)
+        break; // a non-hex character ends the literal, it is not an error
+      appendNibbleBits(Bits, N);
       ++I;
     }
   } else {
     return std::string::npos;
   }
-  if (Bits.size() > Width)
-    Bits = Bits.substr(Bits.size() - Width);
-  while (Bits.size() < Width)
-    Bits.insert(Bits.begin(), '0');
+  // An empty body is a truncated reply, not a zero. Without this the
+  // normalization below pads it to Width and the caller's error signal
+  // never fires: a `(fp #b1 #b10000000 #b)` from a dying child decoded to
+  // a confident -2.0f. Same check bvValueToBinary makes on its own bodies.
+  if (Bits.empty())
+    return std::string::npos;
+  normalizeToWidth(Bits, Width);
   Out += Bits;
   return I;
 }
@@ -2102,10 +2270,13 @@ std::string fpValueToBinary(const std::string &Value, unsigned ExpWidth,
     } else if (IsNaN) {
       Bits.append(ExpWidth, '1');
       // Canonical NaN: top significand bit set, rest zero. (Camada's signed
-      // NaN convention reads the sign bit as 0.)
-      Bits.push_back('1');
-      if (SigWidth >= 1)
+      // NaN convention reads the sign bit as 0.) Guard the leading bit on
+      // SigWidth too, so a zero-width significand does not yield a string
+      // one bit wider than the sort.
+      if (SigWidth >= 1) {
+        Bits.push_back('1');
         Bits.append(SigWidth - 1, '0');
+      }
     }
     return Bits;
   }
@@ -2177,6 +2348,8 @@ bool decimalToFraction(const std::string &S, std::string &Num,
 // signed forms) and only returns success if the value is integral.
 bool rationalValueToFraction(const std::string &Value, std::string &Num,
                              std::string &Den);
+bool rationalValueToFractionCore(const std::string &Value, std::string &Num,
+                                 std::string &Den);
 
 // Decimal long division: divide non-negative decimal string Num by
 // non-negative decimal string Den. If the division is exact, set Quotient
@@ -2255,18 +2428,8 @@ bool decimalDivideExact(const std::string &Num, const std::string &Den,
     int D = 0;
     std::string Multiple = "0";
     for (int Try = 1; Try <= 9; ++Try) {
-      // Compute Try * Den incrementally.
-      std::string Next;
-      int Carry = 0;
-      for (std::size_t I = Den.size(); I-- > 0;) {
-        int Digit = (Den[I] - '0') * Try + Carry;
-        Next.insert(Next.begin(), static_cast<char>('0' + Digit % 10));
-        Carry = Digit / 10;
-      }
-      while (Carry > 0) {
-        Next.insert(Next.begin(), static_cast<char>('0' + Carry % 10));
-        Carry /= 10;
-      }
+      std::string Next = Den;
+      mulDecimal(Next, Try);
       if (cmpDecimal(Next, R) > 0)
         break;
       D = Try;
@@ -2301,8 +2464,14 @@ std::string intValueToDecimal(const std::string &Value) {
   std::string Num, Den;
   if (!rationalValueToFraction(Value, Num, Den))
     return {};
-  if (Den == "1")
+  if (Den == "1") {
+    // Normalize "-0" to "0": a solver may report negated zero as (- 0),
+    // and a caller comparing the string against "0" would read it as
+    // non-zero. The divided path below normalizes it already.
+    if (Num == "-0")
+      return "0";
     return Num;
+  }
 
   // Den != "1": exact-divide Num by Den. Strip the sign first so the
   // divider only sees non-negative magnitudes.
@@ -2328,14 +2497,14 @@ std::string intValueToDecimal(const std::string &Value) {
 //   (/ p q)                 (rational; p and q are integer or decimal)
 //   (- (/ p q))             (negative rational)
 //   (/ (- p) q), (/ p (- q))  (rare but valid)
-bool rationalValueToFraction(const std::string &Value, std::string &Num,
-                             std::string &Den) {
+bool rationalValueToFractionCore(const std::string &Value, std::string &Num,
+                                 std::string &Den) {
   std::string V = trimWS(Value);
   // Strip a leading (- ...) negation, recurse, and flip the numerator sign.
   if (V.size() >= 4 && V[0] == '(' && V[1] == '-' && V[2] == ' ' &&
       V.back() == ')') {
     std::string Inner = trimWS(V.substr(3, V.size() - 4));
-    if (!rationalValueToFraction(Inner, Num, Den))
+    if (!rationalValueToFractionCore(Inner, Num, Den))
       return false;
     if (!Num.empty() && Num[0] == '-')
       Num = Num.substr(1);
@@ -2365,9 +2534,9 @@ bool rationalValueToFraction(const std::string &Value, std::string &Num,
     std::string P = trimWS(Body.substr(0, Split));
     std::string Q = trimWS(Body.substr(Split + 1));
     std::string PNum, PDen, QNum, QDen;
-    if (!rationalValueToFraction(P, PNum, PDen))
+    if (!rationalValueToFractionCore(P, PNum, PDen))
       return false;
-    if (!rationalValueToFraction(Q, QNum, QDen))
+    if (!rationalValueToFractionCore(Q, QNum, QDen))
       return false;
     // (PNum/PDen) / (QNum/QDen) = (PNum*QDen) / (PDen*QNum). For the common
     // case where PDen and QDen are both "1" this collapses to PNum/QNum.
@@ -2395,6 +2564,19 @@ bool rationalValueToFraction(const std::string &Value, std::string &Num,
   return decimalToFraction(Norm, Num, Den);
 }
 
+// Parse, then apply the one sign convention every caller expects: a value of
+// zero is "0", never "-0". A child reporting negated zero as `(- 0)` would
+// otherwise make getRealNumerator disagree with getInt on the same model
+// value, and a caller comparing against "0" would read it as non-zero.
+bool rationalValueToFraction(const std::string &Value, std::string &Num,
+                             std::string &Den) {
+  if (!rationalValueToFractionCore(Value, Num, Den))
+    return false;
+  if (Num == "-0")
+    Num = "0";
+  return true;
+}
+
 } // namespace
 
 std::string SMTLIBSolver::parseIntModelValueForTest(const std::string &Value) {
@@ -2404,8 +2586,9 @@ std::string SMTLIBSolver::parseIntModelValueForTest(const std::string &Value) {
 SMTResult<std::string> SMTLIBSolver::sendGetValue(const SMTExprRef &Exp,
                                                   std::string &Resp) {
   if (!Proc)
-    return SMTError{SMTErrorCode::UnsupportedOperation, SMTBackendKind::SMTLIB,
-                    "SMTLIBSolver write-only mode does not support get*"};
+    return unsupportedError(
+        SMTBackendKind::SMTLIB,
+        "SMTLIBSolver write-only mode does not support get*");
 
   const std::string Cmd = "(get-value (" + renderSMTLIBExpr(Exp) + "))\n";
   if (File)
@@ -2578,9 +2761,9 @@ SMTResult<std::vector<SMTExprRef>> SMTLIBSolver::getUnsatAssumptionsImpl() {
                     "SMTLIBSolver: no child process to query for unsat "
                     "assumptions in write-only mode"};
   if (!UnsatAssumptionsSupported)
-    return SMTError{SMTErrorCode::UnsupportedOperation, SMTBackendKind::SMTLIB,
-                    "The child solver does not support "
-                    ":produce-unsat-assumptions"};
+    return unsupportedError(SMTBackendKind::SMTLIB,
+                            "The child solver does not support "
+                            ":produce-unsat-assumptions");
 
   const std::string Cmd = "(get-unsat-assumptions)\n";
   if (File)
@@ -2672,7 +2855,30 @@ void SMTLIBSolver::dumpImpl(std::string &Out) {
 }
 
 void SMTLIBSolver::dumpModelImpl(std::string &Out) {
-  Out = "SMTLIBSolver write-only mode does not produce a model.\n";
+  // Write-only mode has no child to ask, and the common layer's contract is
+  // that an empty dump means "no model" -- a prose placeholder here would
+  // read as a model to a caller that branches on emptiness.
+  if (!Proc) {
+    Out.clear();
+    return;
+  }
+  const std::string Cmd = "(get-model)\n";
+  if (File)
+    File->emitRaw(Cmd);
+  Proc->emitRaw(Cmd);
+  Proc->flush();
+  const std::string Resp = Proc->readResponse();
+  // A child that does not implement (get-model), or whose context cannot
+  // produce one, answers `(error ...)` or `unsupported`. Handing that back
+  // would present an error message as model text to a caller branching on
+  // emptiness, so report it the way the contract does -- and the way
+  // getUnsatAssumptionsImpl already screens the same replies.
+  if (Resp.empty() || Resp.compare(0, 6, "(error") == 0 ||
+      Resp.compare(0, 11, "unsupported") == 0) {
+    Out.clear();
+    return;
+  }
+  Out = Resp;
 }
 
 std::string SMTLIBSolver::getSolverNameAndVersion() const {

@@ -13,6 +13,7 @@
 #include <fstream>
 #include <functional>
 #include <iomanip>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <unistd.h>
@@ -121,30 +122,30 @@ std::string defaultBackend() {
 #endif
 }
 
-bool backendSupportsTuples(const std::string &backend) {
-  return backend == "cvc5" || backend == "z3" || backend == "smtlib";
-}
-
-// STP has no uninterpreted functions; mkFunctionSort aborts there.
-bool backendSupportsUF(const std::string &backend) { return backend != "stp"; }
-
 // Optional substring filter on benchmark case names (third CLI argument).
 // Empty means "run everything".
 std::string caseFilter;
 std::size_t casesRun = 0;
 
+// Runs one case on a fresh solver. A case that Requires a feature the backend
+// lacks is dropped (not counted, not printed): the check is made on the solver
+// the case would run on, inside the measured region, so a probe cannot
+// disturb the retained-memory figures the baseline comparison reads.
 void runCase(const std::string &backend, const std::string &name,
              std::size_t iterations,
-             const std::function<void(camada::SMTSolver &, std::size_t)> &fn) {
+             const std::function<void(camada::SMTSolver &, std::size_t)> &fn,
+             std::optional<camada::SolverFeature> Requires = std::nullopt) {
   if (!caseFilter.empty() && name.find(caseFilter) == std::string::npos)
     return;
-  ++casesRun;
   const std::size_t rss_before_kb = readCurrentRSSKiB();
   auto start = Clock::now();
   {
     auto solver = createSolver(backend);
+    if (Requires && !solver->supports(*Requires))
+      return;
     fn(*solver, iterations);
   }
+  ++casesRun;
   auto end = Clock::now();
   const std::size_t rss_after_kb = readCurrentRSSKiB();
 
@@ -358,6 +359,35 @@ void benchmarkTupleSortCacheHit(camada::SMTSolver &solver,
 
   for (std::size_t i = 0; i < iterations; ++i)
     sink += solver.mkTupleSort(elements)->getTupleElementSorts().size();
+
+  (void)sink;
+}
+
+void benchmarkUnsatAssumptionCore(camada::SMTSolver &solver,
+                                  std::size_t iterations) {
+  constexpr std::size_t CoreSize = 64;
+  auto false_expr = solver.mkBool(false);
+  std::vector<camada::SMTExprRef> assumptions;
+  assumptions.reserve(CoreSize);
+
+  auto all_assumptions = solver.mkBool(true);
+  for (std::size_t i = 0; i < CoreSize; ++i) {
+    auto assumption = solver.mkSymbol("core_assumption_" + std::to_string(i),
+                                      solver.mkBoolSort());
+    assumptions.push_back(assumption);
+    all_assumptions = solver.mkAnd(all_assumptions, assumption);
+  }
+  solver.addConstraint(solver.mkEqual(all_assumptions, false_expr));
+
+  volatile std::size_t sink = 0;
+  for (std::size_t i = 0; i < iterations; ++i) {
+    if (solver.checkSatAssuming(assumptions) != camada::CheckResult::UNSAT)
+      throw std::runtime_error("Expected UNSAT in unsat-assumption benchmark");
+    auto core = solver.getUnsatAssumptions();
+    if (!core)
+      throw std::runtime_error("Unsat assumptions are not available");
+    sink += core.value().size();
+  }
 
   (void)sink;
 }
@@ -697,12 +727,18 @@ int main(int argc, char **argv) {
     // emission there.
     if (backend != "smtlib")
       runCase(backend, "array_solve", iterations, benchmarkArraySolve);
-    if (backendSupportsUF(backend))
-      runCase(backend, "function_sort_cache_hit", iterations,
-              benchmarkFunctionSortCacheHit);
-    if (backendSupportsTuples(backend))
-      runCase(backend, "tuple_sort_cache_hit", iterations,
-              benchmarkTupleSortCacheHit);
+    runCase(backend, "function_sort_cache_hit", iterations,
+            benchmarkFunctionSortCacheHit,
+            camada::SolverFeature::UninterpretedFunctions);
+    runCase(backend, "tuple_sort_cache_hit", iterations,
+            benchmarkTupleSortCacheHit, camada::SolverFeature::NativeTuples);
+    // Core production is opt-in at construction and may slow the engine, so
+    // enable it only for this case.
+    solverConfig.UseUnsatAssumptions = true;
+    runCase(backend, "unsat_assumption_core", iterations,
+            benchmarkUnsatAssumptionCore,
+            camada::SolverFeature::UnsatAssumptions);
+    solverConfig.UseUnsatAssumptions = false;
     runCase(backend, "fp_from_bv", iterations, benchmarkFPFromBV);
     runCase(backend, "fp_add_only", iterations, benchmarkFPAddOnly);
     runCase(backend, "fp_div_only", iterations, benchmarkFPDivOnly);

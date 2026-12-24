@@ -41,7 +41,9 @@ namespace camada {
 ///
 /// - Native: use the backend's native floating-point sort (`Float32Sort`
 ///   in z3, `mkFloatingPoint` in cvc5, etc.). Requires native FP
-///   support in the backend; fastest path on solvers that have it.
+///   support in the backend; fastest path on solvers that have it. On a
+///   backend without it (`SolverFeature::NativeFloatingPoint`) Native is
+///   the BV encoding, with the same sorts and symbols.
 /// - BV: bit-blast every FP value into a fixed-width bit-vector and
 ///   emulate the IEEE-754 operations through Camada's common-layer
 ///   encoder. The only path available on backends without native FP
@@ -62,9 +64,12 @@ enum class FPEncoding : bool { Native, BV };
 /// ites may mix them); the choice only affects how the "every element
 /// equals InitValue" semantics are produced.
 ///
-/// - Auto: native `((as const ...) v)` when the backend supports it, the
-///   Camada lazy lowering otherwise. The right default for almost all uses.
-/// - Native: force the backend operator; fails on backends without one.
+/// - Auto: native `((as const ...) v)` when the backend supports it for this
+///   initializer, the Camada lazy lowering otherwise. The right default for
+///   almost all uses.
+/// - Native: force the backend operator; fails on backends without one, and
+///   on a backend whose operator takes only a literal (CVC5) when the
+///   initializer is a symbol or a computed term.
 /// - Lazy: force the Camada lowering — a fresh array symbol whose default
 ///   value is asserted on demand at each index the formula observes. Works
 ///   at any index width and is the entry point for initializers that have
@@ -197,6 +202,20 @@ enum class UnknownReason : std::uint8_t {
   NotApplicable,
 };
 
+/// Which backend a solver is. For consumers that choose between equivalent
+/// encodings by measured backend performance, which no capability bit can
+/// express; prefer supports(SolverFeature) for anything a backend can or
+/// cannot do. The SMT-LIB pipeline reports SMTLIB whatever child it drives.
+enum class SolverKind : std::uint8_t {
+  Bitwuzla,
+  CVC5,
+  MathSAT,
+  SMTLIB,
+  STP,
+  Yices,
+  Z3,
+};
+
 /// Capabilities a backend may or may not implement, queryable through
 /// SMTSolver::supports() instead of discovering them through aborts or
 /// UnsupportedOperation errors.
@@ -207,7 +226,9 @@ enum class UnknownReason : std::uint8_t {
 /// describe what Camada emits — a particular child solver may still
 /// reject a construct at runtime.
 enum class SolverFeature : std::uint8_t {
-  /// Int/Real sorts and arithmetic (mkIntSort, mkRealSort, mkArith*).
+  /// Int/Real sorts and arithmetic (mkIntSort, mkRealSort, mkArith*). On Yices
+  /// this follows the logic the solver was created with (SolverConfig::Logic):
+  /// its default QF_AUFBV context has no arithmetic.
   IntRealArithmetic,
   /// Quantified formulas (mkForall, mkExists).
   Quantifiers,
@@ -242,6 +263,8 @@ enum class SolverFeature : std::uint8_t {
   /// arrays (see issue #79). Lazily lowered constant arrays are answered
   /// by the common layer on every backend regardless.
   ArrayModels,
+  /// renew(): a fresh backend instance over the terms already built.
+  Renew,
 };
 
 /// Coarse-grained error categories for operations that return `SMTResult<T>`.

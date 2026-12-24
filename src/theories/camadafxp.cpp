@@ -374,6 +374,35 @@ SMTExprRef shiftRounded(SMTSolverImpl &S, const SMTExprRef &Val, unsigned Shift,
                  Floor);
 }
 
+// The exact product of two aligned W-bit values, at 2W bits, with the
+// doubled fraction reduced back to N bits under Mode. Every consumer (mul,
+// its saturating form) then takes the low W bits or clamps.
+SMTExprRef exactProduct(SMTSolverImpl &S, const AlignedPair &P, FXPRM Mode) {
+  SMTExprRef L = extendRaw(S, P.LHS, P.Fmt.IsSigned, P.Fmt.Width);
+  SMTExprRef R = extendRaw(S, P.RHS, P.Fmt.IsSigned, P.Fmt.Width);
+  SMTExprRef Prod = S.mkBVMul(L, R);
+  return shiftRounded(S, Prod, P.Fmt.FracBits, 2 * P.Fmt.Width, P.Fmt.IsSigned,
+                      Mode);
+}
+
+// (lhs * 2^N) / rhs at 2W bits: extend first, then scale the dividend (the
+// shift cannot overflow 2W since N <= W). The quotient is a floor adjusted
+// to Mode. FXPRM::TowardNegative reproduces C: TR 18037 leaves the
+// direction implementation-defined and Clang floors (LLVM sdiv.fix), pinned
+// by the execution oracle (scripts/fxp_oracle_gen.py); the C integer
+// division analogy does not govern fixed-point.
+SMTExprRef exactQuotient(SMTSolverImpl &S, const AlignedPair &P, FXPRM Mode) {
+  const unsigned W2 = 2 * P.Fmt.Width;
+  SMTExprRef L = extendRaw(S, P.LHS, P.Fmt.IsSigned, P.Fmt.Width);
+  SMTExprRef R = extendRaw(S, P.RHS, P.Fmt.IsSigned, P.Fmt.Width);
+  if (P.Fmt.FracBits != 0)
+    L = S.mkBVShl(L, S.mkBVFromDec(P.Fmt.FracBits, W2));
+  SMTExprRef Quot = P.Fmt.IsSigned ? S.mkBVSDiv(L, R) : S.mkBVUDiv(L, R);
+  if (P.Fmt.IsSigned)
+    Quot = floorAdjustQuotient(S, Quot, L, R, W2);
+  return roundQuotient(S, Quot, L, R, W2, P.Fmt.IsSigned, Mode);
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -401,6 +430,7 @@ SMTSortRef SMTSolverImpl::mkFXPSort(unsigned Width, unsigned FracBits,
 
 SMTExprRef SMTSolverImpl::mkFXPFromBin(const std::string &RawBits,
                                        const SMTSortRef &To) {
+  requireOwned(To);
   requireFXPSort(To);
   fatalErrorIf(RawBits.size() != To->getWidth(),
                "Fixed-point literal width must match the sort width");
@@ -410,7 +440,9 @@ SMTExprRef SMTSolverImpl::mkFXPFromBin(const std::string &RawBits,
 
 SMTExprRef SMTSolverImpl::mkFXPFromRawBV(const SMTExprRef &Exp,
                                          const SMTSortRef &To) {
+  requireOwned(Exp);
   fatalErrorIf(!Exp->Sort->isBVSort(), "Expected bit-vector expression");
+  requireOwned(To);
   requireFXPSort(To);
   fatalErrorIf(Exp->getWidth() != To->getWidth(),
                "Bit-vector and fixed-point target widths must match");
@@ -418,6 +450,8 @@ SMTExprRef SMTSolverImpl::mkFXPFromRawBV(const SMTExprRef &Exp,
 }
 
 SMTExprRef SMTSolverImpl::mkFXPToRawBV(const SMTExprRef &Exp) {
+  // Every FXP operation reads its operands through here.
+  requireOwned(Exp);
   requireFXP(Exp);
   // Retag to a plain BV sort so downstream BV operations' same-sort checks
   // do not see a distinct FXP sort kind (the IEEEFPToBV precedent).
@@ -454,15 +488,10 @@ SMTExprRef SMTSolverImpl::mkFXPNeg(const SMTExprRef &Exp) {
 SMTExprRef SMTSolverImpl::mkFXPMul(const SMTExprRef &LHS, const SMTExprRef &RHS,
                                    FXPRM Mode) {
   AlignedPair P = alignPair(*this, LHS, RHS);
-  // The exact product of two W-bit values fits in 2W bits; drop the extra
-  // fraction bits of the raw product under Mode, then take the low W bits.
-  // The dropped bits decide the rounding and are gone after the shift, so
-  // no caller could recover this from a truncating result.
-  SMTExprRef L = extendRaw(*this, P.LHS, P.Fmt.IsSigned, P.Fmt.Width);
-  SMTExprRef R = extendRaw(*this, P.RHS, P.Fmt.IsSigned, P.Fmt.Width);
-  SMTExprRef Prod = mkBVMul(L, R);
-  Prod = shiftRounded(*this, Prod, P.Fmt.FracBits, 2 * P.Fmt.Width,
-                      P.Fmt.IsSigned, Mode);
+  // Take the low W bits of the exact product. The dropped bits decide the
+  // rounding and are gone after the shift, so no caller could recover this
+  // from a truncating result.
+  SMTExprRef Prod = exactProduct(*this, P, Mode);
   return rewrapExprImpl(*mkBVExtract(P.Fmt.Width - 1, 0, Prod),
                         mkFXPSort(P.Fmt.Width, P.Fmt.FracBits, P.Fmt.IsSigned),
                         SMTExprKind::FXPMul);
@@ -471,23 +500,7 @@ SMTExprRef SMTSolverImpl::mkFXPMul(const SMTExprRef &LHS, const SMTExprRef &RHS,
 SMTExprRef SMTSolverImpl::mkFXPDiv(const SMTExprRef &LHS, const SMTExprRef &RHS,
                                    FXPRM Mode) {
   AlignedPair P = alignPair(*this, LHS, RHS);
-  // (lhs * 2^N) / rhs at double width: extend first, then scale the
-  // dividend — the shift cannot overflow 2W since N <= W.
-  //
-  // The quotient is computed as a floor and then adjusted to Mode.
-  // FXPRM::TowardNegative reproduces C: TR 18037 leaves the direction
-  // implementation-defined and Clang floors (LLVM sdiv.fix), pinned by
-  // the execution oracle (scripts/fxp_oracle_gen.py) — the
-  // C-integer-division analogy does not govern fixed-point.
-  SMTExprRef L = extendRaw(*this, P.LHS, P.Fmt.IsSigned, P.Fmt.Width);
-  SMTExprRef R = extendRaw(*this, P.RHS, P.Fmt.IsSigned, P.Fmt.Width);
-  if (P.Fmt.FracBits != 0)
-    L = mkBVShl(L, mkBVFromDec(P.Fmt.FracBits, 2 * P.Fmt.Width));
-  SMTExprRef Quot = P.Fmt.IsSigned ? mkBVSDiv(L, R) : mkBVUDiv(L, R);
-  if (P.Fmt.IsSigned)
-    Quot = floorAdjustQuotient(*this, Quot, L, R, 2 * P.Fmt.Width);
-  Quot =
-      roundQuotient(*this, Quot, L, R, 2 * P.Fmt.Width, P.Fmt.IsSigned, Mode);
+  SMTExprRef Quot = exactQuotient(*this, P, Mode);
   return rewrapExprImpl(*mkBVExtract(P.Fmt.Width - 1, 0, Quot),
                         mkFXPSort(P.Fmt.Width, P.Fmt.FracBits, P.Fmt.IsSigned),
                         SMTExprKind::FXPDiv);
@@ -564,15 +577,10 @@ SMTExprRef SMTSolverImpl::mkFXPNegSat(const SMTExprRef &Exp) {
 SMTExprRef SMTSolverImpl::mkFXPMulSat(const SMTExprRef &LHS,
                                       const SMTExprRef &RHS, FXPRM Mode) {
   AlignedPair P = alignPair(*this, LHS, RHS);
-  // Same 2W exact product and floor shift as mkFXPMul; clamp instead of
-  // truncating. Unsigned products can set the top bit at 2W, so the
-  // comparisons follow the format signedness (mirroring the overflow
-  // predicate).
-  SMTExprRef L = extendRaw(*this, P.LHS, P.Fmt.IsSigned, P.Fmt.Width);
-  SMTExprRef R = extendRaw(*this, P.RHS, P.Fmt.IsSigned, P.Fmt.Width);
-  SMTExprRef Prod = mkBVMul(L, R);
-  Prod = shiftRounded(*this, Prod, P.Fmt.FracBits, 2 * P.Fmt.Width,
-                      P.Fmt.IsSigned, Mode);
+  // Same exact product as mkFXPMul; clamp instead of truncating. Unsigned
+  // products can set the top bit at 2W, so the comparisons follow the
+  // format signedness (mirroring the overflow predicate).
+  SMTExprRef Prod = exactProduct(*this, P, Mode);
   return rewrapExprImpl(
       *clampRaw(*this, Prod, 2 * P.Fmt.Width, P.Fmt, P.Fmt.IsSigned),
       mkFXPSort(P.Fmt.Width, P.Fmt.FracBits, P.Fmt.IsSigned),
@@ -582,18 +590,10 @@ SMTExprRef SMTSolverImpl::mkFXPMulSat(const SMTExprRef &LHS,
 SMTExprRef SMTSolverImpl::mkFXPDivSat(const SMTExprRef &LHS,
                                       const SMTExprRef &RHS, FXPRM Mode) {
   AlignedPair P = alignPair(*this, LHS, RHS);
-  // Same 2W scaled dividend and floored quotient as mkFXPDiv; clamp
-  // instead of truncating. The signed min/-1 case lands above max at 2W
-  // and clamps there. The value is meaningful only under !mkFXPDivByZero.
-  SMTExprRef L = extendRaw(*this, P.LHS, P.Fmt.IsSigned, P.Fmt.Width);
-  SMTExprRef R = extendRaw(*this, P.RHS, P.Fmt.IsSigned, P.Fmt.Width);
-  if (P.Fmt.FracBits != 0)
-    L = mkBVShl(L, mkBVFromDec(P.Fmt.FracBits, 2 * P.Fmt.Width));
-  SMTExprRef Quot = P.Fmt.IsSigned ? mkBVSDiv(L, R) : mkBVUDiv(L, R);
-  if (P.Fmt.IsSigned)
-    Quot = floorAdjustQuotient(*this, Quot, L, R, 2 * P.Fmt.Width);
-  Quot =
-      roundQuotient(*this, Quot, L, R, 2 * P.Fmt.Width, P.Fmt.IsSigned, Mode);
+  // Same exact quotient as mkFXPDiv; clamp instead of truncating. The
+  // signed min/-1 case lands above max at 2W and clamps there. The value is
+  // meaningful only under !mkFXPDivByZero.
+  SMTExprRef Quot = exactQuotient(*this, P, Mode);
   return rewrapExprImpl(
       *clampRaw(*this, Quot, 2 * P.Fmt.Width, P.Fmt, P.Fmt.IsSigned),
       mkFXPSort(P.Fmt.Width, P.Fmt.FracBits, P.Fmt.IsSigned),
@@ -834,6 +834,33 @@ SMTExprRef SMTSolverImpl::mkFXPShlOverflow(const SMTExprRef &Exp,
 
 namespace {
 
+// Moves a wide raw value from the source fraction width to the target's:
+// widening the fraction is exact, narrowing rounds under Mode.
+SMTExprRef rescaleFraction(SMTSolverImpl &S, SMTExprRef Raw, unsigned Wide,
+                           const FXPFormat &From, const FXPFormat &To,
+                           FXPRM Mode) {
+  if (To.FracBits > From.FracBits)
+    return S.mkBVShl(Raw, S.mkBVFromDec(To.FracBits - From.FracBits, Wide));
+  if (From.FracBits > To.FracBits)
+    return shiftRounded(S, Raw, From.FracBits - To.FracBits, Wide,
+                        From.IsSigned, Mode);
+  return Raw;
+}
+
+// The wide intermediate for a fixed-point to integer conversion: room for
+// the integer part at the target width plus the fraction, and one slack bit
+// so the view is sign-correct for both signednesses. Returns the extended raw
+// value already rounded to an integer under Mode.
+std::pair<SMTExprRef, unsigned> wideForBV(SMTSolverImpl &S,
+                                          const SMTExprRef &Exp,
+                                          unsigned ToWidth, FXPRM Mode) {
+  FXPFormat From = formatOf(Exp->Sort);
+  unsigned Wide = std::max(From.Width, ToWidth + From.FracBits) + 1;
+  SMTExprRef Raw = S.mkFXPToRawBV(Exp);
+  Raw = extendRaw(S, Raw, From.IsSigned, Wide - From.Width);
+  return {shiftRounded(S, Raw, From.FracBits, Wide, From.IsSigned, Mode), Wide};
+}
+
 // Shared by mkFXPToFXP and its overflow predicate: the source raw view in a
 // wide intermediate, extended (per source signedness) with enough headroom
 // that neither the value's fraction-alignment shift nor the bound scaling in
@@ -857,42 +884,32 @@ std::pair<SMTExprRef, unsigned> wideForConversion(SMTSolverImpl &S,
 SMTExprRef SMTSolverImpl::mkFXPToFXP(const SMTExprRef &Exp,
                                      const SMTSortRef &To, FXPRM Mode) {
   requireFXP(Exp);
+  requireOwned(To);
   requireFXPSort(To);
   FXPFormat From = formatOf(Exp->Sort);
   FXPFormat Target = formatOf(To);
   auto [Raw, Wide] = wideForConversion(*this, Exp, Target);
-  if (Target.FracBits > From.FracBits) {
-    // Widening the fraction is exact, so Mode never applies.
-    Raw = mkBVShl(Raw, mkBVFromDec(Target.FracBits - From.FracBits, Wide));
-  } else if (From.FracBits > Target.FracBits) {
-    Raw = shiftRounded(*this, Raw, From.FracBits - Target.FracBits, Wide,
-                       From.IsSigned, Mode);
-  }
+  Raw = rescaleFraction(*this, Raw, Wide, From, Target, Mode);
   return rewrapExprImpl(*mkBVExtract(Target.Width - 1, 0, Raw), To,
                         SMTExprKind::FXPToFXP);
 }
 
 SMTExprRef SMTSolverImpl::mkFXPToFXPOverflow(const SMTExprRef &Exp,
-                                             const SMTSortRef &To, FXPRM Mode) {
+                                             const SMTSortRef &To,
+                                             FXPRM /*Mode*/) {
   requireFXP(Exp);
+  requireOwned(To);
   requireFXPSort(To);
   FXPFormat From = formatOf(Exp->Sort);
   FXPFormat Target = formatOf(To);
   auto [Raw, Wide] = wideForConversion(*this, Exp, Target);
-  // Round FIRST, then compare against the bounds. Testing the exact value
-  // would be wrong for any mode that can round away from zero: a Q8.8
-  // value of 7.96875 fits a signed Q4.4 exactly (127) under truncation
-  // but rounds to 128 under nearest, which does not fit. The predicate
-  // has to agree with the conversion it describes.
-  if (From.FracBits > Target.FracBits)
-    Raw = shiftRounded(*this, Raw, From.FracBits - Target.FracBits, Wide,
-                       From.IsSigned, Mode);
+  // TR 18037 4.1.3: overflow is a property of the exact source value, so
+  // no rounding here. The mode cannot matter: min and max are
+  // representable, so an in-range value never rounds out of range.
   // Bring value and bounds to a common scale; Wide has headroom for both.
-  unsigned Effective =
-      From.FracBits > Target.FracBits ? Target.FracBits : From.FracBits;
-  unsigned Scale = std::max(Effective, Target.FracBits);
-  if (Scale > Effective)
-    Raw = mkBVShl(Raw, mkBVFromDec(Scale - Effective, Wide));
+  unsigned Scale = std::max(From.FracBits, Target.FracBits);
+  if (Scale > From.FracBits)
+    Raw = mkBVShl(Raw, mkBVFromDec(Scale - From.FracBits, Wide));
   unsigned BoundShift = Scale - Target.FracBits;
   // The wide value is sign-correct thanks to the slack bit, so signed
   // comparisons are exact for both signednesses of the source.
@@ -904,6 +921,7 @@ SMTExprRef SMTSolverImpl::mkFXPToFXPOverflow(const SMTExprRef &Exp,
 SMTExprRef SMTSolverImpl::mkFXPToFXPSat(const SMTExprRef &Exp,
                                         const SMTSortRef &To, FXPRM Mode) {
   requireFXP(Exp);
+  requireOwned(To);
   requireFXPSort(To);
   FXPFormat From = formatOf(Exp->Sort);
   FXPFormat Target = formatOf(To);
@@ -913,12 +931,7 @@ SMTExprRef SMTSolverImpl::mkFXPToFXPSat(const SMTExprRef &Exp,
   // slack bit keeps the view sign-correct for both source signednesses,
   // so the comparisons are signed (the overflow predicate's argument).
   auto [Raw, Wide] = wideForConversion(*this, Exp, Target);
-  if (Target.FracBits > From.FracBits) {
-    Raw = mkBVShl(Raw, mkBVFromDec(Target.FracBits - From.FracBits, Wide));
-  } else if (From.FracBits > Target.FracBits) {
-    Raw = shiftRounded(*this, Raw, From.FracBits - Target.FracBits, Wide,
-                       From.IsSigned, Mode);
-  }
+  Raw = rescaleFraction(*this, Raw, Wide, From, Target, Mode);
   return rewrapExprImpl(*clampRaw(*this, Raw, Wide, Target,
                                   /*SignedCmp=*/true),
                         To, SMTExprKind::FXPToFXPSat);
@@ -926,7 +939,9 @@ SMTExprRef SMTSolverImpl::mkFXPToFXPSat(const SMTExprRef &Exp,
 
 SMTExprRef SMTSolverImpl::mkFXPFromBV(const SMTExprRef &Exp, bool SrcSigned,
                                       const SMTSortRef &To) {
+  requireOwned(Exp);
   fatalErrorIf(!Exp->Sort->isBVSort(), "Expected bit-vector expression");
+  requireOwned(To);
   requireFXPSort(To);
   // An integer is a fixed-point value with zero fraction bits; converting
   // is then a format conversion from (width, 0, source signedness) — the
@@ -943,17 +958,13 @@ SMTExprRef SMTSolverImpl::mkFXPToBV(const SMTExprRef &Exp, unsigned ToWidth,
                                     FXPRM Mode) {
   requireFXP(Exp);
   fatalErrorIf(ToWidth == 0, "Target width must be non-zero");
-  FXPFormat From = formatOf(Exp->Sort);
   // Pass FXPRM::TowardZero for the direction TR 18037 specifies for
   // fixed-point to integer conversion; shiftRounded implements it as a
   // floor plus a correction for negatives, which is what the previous
   // signed-division-by-2^N encoding computed (-1.5 -> -1, where a plain
   // arithmetic shift would give -2). The target integer's signedness
   // follows the source format's.
-  unsigned Wide = std::max(From.Width, ToWidth + From.FracBits) + 1;
-  SMTExprRef Raw = mkFXPToRawBV(Exp);
-  Raw = extendRaw(*this, Raw, From.IsSigned, Wide - From.Width);
-  Raw = shiftRounded(*this, Raw, From.FracBits, Wide, From.IsSigned, Mode);
+  SMTExprRef Raw = wideForBV(*this, Exp, ToWidth, Mode).first;
   return rewrapExprImpl(*mkBVExtract(ToWidth - 1, 0, Raw), mkBVSort(ToWidth),
                         SMTExprKind::FXPToBV);
 }
@@ -963,16 +974,12 @@ SMTExprRef SMTSolverImpl::mkFXPToBVOverflow(const SMTExprRef &Exp,
                                             FXPRM Mode) {
   requireFXP(Exp);
   fatalErrorIf(ToWidth == 0, "Target width must be non-zero");
-  FXPFormat From = formatOf(Exp->Sort);
   // C converts to integer by taking the toward-zero integral part first
   // and is UB iff *that* does not fit; pass FXPRM::TowardZero for it.
   // The check is on the ROUNDED value under Mode, so the predicate always
   // agrees with the conversion it describes -- a value that fits when
   // truncated can round out of range under a nearest mode.
-  unsigned Wide = std::max(From.Width, ToWidth + From.FracBits) + 1;
-  SMTExprRef Raw = mkFXPToRawBV(Exp);
-  Raw = extendRaw(*this, Raw, From.IsSigned, Wide - From.Width);
-  Raw = shiftRounded(*this, Raw, From.FracBits, Wide, From.IsSigned, Mode);
+  auto [Raw, Wide] = wideForBV(*this, Exp, ToWidth, Mode);
   FXPFormat IntTarget{ToWidth, 0, ToSigned};
   SMTExprRef Max = mkBVFromBin(maxRawBits(IntTarget, Wide), Wide);
   SMTExprRef Min = mkBVFromBin(minRawBits(IntTarget, Wide), Wide);
@@ -983,15 +990,11 @@ SMTExprRef SMTSolverImpl::mkFXPToBVSat(const SMTExprRef &Exp, unsigned ToWidth,
                                        bool ToSigned, FXPRM Mode) {
   requireFXP(Exp);
   fatalErrorIf(ToWidth == 0, "Target width must be non-zero");
-  FXPFormat From = formatOf(Exp->Sort);
   // Same rounding as mkFXPToBV under Mode, clamped to the integer
   // target's range instead of truncated, so a value that rounds past the
   // maximum saturates. Wide's slack bit keeps the comparisons
   // sign-correct for both signednesses.
-  unsigned Wide = std::max(From.Width, ToWidth + From.FracBits) + 1;
-  SMTExprRef Raw = mkFXPToRawBV(Exp);
-  Raw = extendRaw(*this, Raw, From.IsSigned, Wide - From.Width);
-  Raw = shiftRounded(*this, Raw, From.FracBits, Wide, From.IsSigned, Mode);
+  auto [Raw, Wide] = wideForBV(*this, Exp, ToWidth, Mode);
   FXPFormat IntTarget{ToWidth, 0, ToSigned};
   return rewrapExprImpl(*clampRaw(*this, Raw, Wide, IntTarget,
                                   /*SignedCmp=*/true),
@@ -1104,6 +1107,9 @@ SMTExprRef SMTSolverImpl::mkFXPCountls(const SMTExprRef &Exp,
   fatalErrorIf(ToWidth < 64 && (F.IsSigned ? F.Width - 1 : F.Width) >
                                    (uint64_t(1) << ToWidth) - 1,
                "Target width is too narrow to hold the leading-sign count");
+  // A 1-bit signed value is all sign bit: nothing is left to count.
+  if (F.IsSigned && F.Width == 1)
+    return mkBVFromDec(0, ToWidth);
   SMTExprRef Raw = mkFXPToRawBV(Exp);
   // Complementing a negative value turns leading ones into leading
   // zeros, so both signs reduce to counting leading zeros; the sign bit
@@ -1177,17 +1183,21 @@ const ExpFormatBound *findExpBound(const FXPFormat &F) {
 // width is cheap here.
 constexpr unsigned ExpGuardBits = 32;
 
-// floor(ln2 * 2^Prec) as a Width-bit binary string, computed exactly from
-// ln2 = sum_{k>=1} 1/(k*2^k). The series is truncated where its terms fall
-// below the last bit kept, so the result is exact for any Prec; deriving
-// it here rather than hard-coding digits keeps the constant tied to the
-// intermediate width the caller actually uses.
+// floor(ln2 * 2^Prec) as a Width-bit binary string, from
+// ln2 = sum_{k>=1} 1/(k*2^k). Every term is floored by its long division, so
+// summing at Prec bits would leave the constant up to Prec units short, which
+// is enough to misround the last bit of exp() near the end of a wide format.
+// The series is summed with ln2ExtraBits more bits instead, so those losses
+// land below the last bit kept.
+constexpr unsigned ln2ExtraBits = 32;
+
 std::string ln2Bits(unsigned Width, unsigned Prec) {
-  std::vector<uint32_t> Acc(Width / 32 + 2, 0);
-  for (unsigned K = 1; K <= Prec; ++K) {
-    // Term = 2^(Prec-K) / K, by long division over the limbs.
+  const unsigned Total = Prec + ln2ExtraBits;
+  std::vector<uint32_t> Acc(std::max(Width, Total) / 32 + 2, 0);
+  for (unsigned K = 1; K <= Total; ++K) {
+    // Term = 2^(Total-K) / K, by long division over the limbs.
     std::vector<uint32_t> T(Acc.size(), 0);
-    unsigned Bit = Prec - K;
+    unsigned Bit = Total - K;
     T[Bit / 32] = 1u << (Bit % 32);
     uint64_t Rem = 0;
     for (size_t I = T.size(); I-- > 0;) {
@@ -1203,9 +1213,11 @@ std::string ln2Bits(unsigned Width, unsigned Prec) {
     }
   }
   std::string Bits(Width, '0');
-  for (unsigned I = 0; I < Width; ++I)
-    if ((Acc[I / 32] >> (I % 32)) & 1)
+  for (unsigned I = 0; I < Width; ++I) {
+    const unsigned J = I + ln2ExtraBits;
+    if ((Acc[J / 32] >> (J % 32)) & 1)
       Bits[Width - 1 - I] = '1';
+  }
   return Bits;
 }
 
@@ -1299,17 +1311,9 @@ SMTExprRef SMTSolverImpl::mkFXPExp(const SMTExprRef &Exp) {
       mkIte(mkBVSlt(SafeK, Zero), mkBVLshr(Acc, NegK), mkBVShl(Acc, SafeK));
 
   // Round to the format's fraction width, to nearest with ties to even.
-  unsigned Shift = P - F.FracBits;
-  SMTExprRef Q = mkBVLshr(Scaled, mkBVFromDec(Shift, W));
-  SMTExprRef Half = mkBVFromBin(
-      std::string(W - Shift, '0') + "1" + std::string(Shift - 1, '0'), W);
-  std::string LowMaskBits(W, '0');
-  for (unsigned I = 0; I < Shift; ++I)
-    LowMaskBits[W - 1 - I] = '1';
-  SMTExprRef Low = mkBVAnd(Scaled, mkBVFromBin(LowMaskBits, W));
-  SMTExprRef Odd = mkEqual(mkBVExtract(0, 0, Q), mkBVFromDec(1, 1));
-  SMTExprRef RoundUp = mkOr(mkBVUgt(Low, Half), mkAnd(mkEqual(Low, Half), Odd));
-  Q = mkIte(RoundUp, mkBVAdd(Q, mkBVFromDec(1, W)), Q);
+  // Scaled is non-negative here, so the unsigned shift is exact.
+  SMTExprRef Q = shiftRounded(*this, Scaled, P - F.FracBits, W,
+                              /*Signed=*/false, FXPRM::NearestTiesToEven);
 
   // Saturate: everything above the format's maximum clamps to it, and the
   // out-of-range inputs set aside before the shift take their answers
@@ -1363,7 +1367,9 @@ SMTExprRef SMTSolverImpl::mkFXPSqrt(const SMTExprRef &Exp, FXPRM Mode) {
   // exactly, so every mode is an adjustment from the floor. The true root
   // lies above the midpoint between Root and Root+1 exactly when
   // Rem > Root, since (Root + 1/2)^2 = Root^2 + Root + 1/4 and Rem is an
-  // integer; it is an exact tie when Rem == Root.
+  // integer. Rem == Root is below the midpoint, not on it: the midpoint
+  // squared is never an integer, so a square root has no ties and every
+  // nearest mode rounds up on the same condition.
   //
   // A square root is never exactly representable unless Rem == 0, so the
   // directed modes only need to know whether the result is inexact.
@@ -1383,18 +1389,21 @@ SMTExprRef SMTSolverImpl::mkFXPSqrt(const SMTExprRef &Exp, FXPRM Mode) {
     break;
   case FXPRM::NearestTiesTowardPositive:
   case FXPRM::NearestTiesAwayFromZero:
-    // The root is non-negative, so both tie directions round up. The
-    // Rem != 0 guard matters at Root == 0: an exact zero would otherwise
-    // satisfy Rem >= Root and round up to one.
-    RoundUp = mkAnd(mkNot(RemZero), mkBVUge(Rem, Root));
+  case FXPRM::NearestTiesToEven:
+    // Rem > Root implies Rem != 0, so an exact root never rounds up.
+    RoundUp = mkBVUgt(Rem, Root);
     break;
-  case FXPRM::NearestTiesToEven: {
-    SMTExprRef RootOdd = mkEqual(mkBVExtract(0, 0, Root), mkBVFromDec(1, 1));
-    RoundUp = mkOr(mkBVUgt(Rem, Root), mkAnd(mkEqual(Rem, Root), RootOdd));
-    break;
-  }
   }
   Root = mkIte(RoundUp, mkBVAdd(Root, One), Root);
+
+  // The round-up can carry Root past the format maximum: the square root of
+  // the largest all-fraction value rounds up to exactly 1.0, which an
+  // all-fraction format cannot represent. Truncating to F.Width would wrap
+  // that to the most negative value -- a negative square root of a positive
+  // number -- so clamp to the format maximum instead, as the overflow paths
+  // elsewhere in this file do.
+  SMTExprRef MaxRaw = mkBVFromBin(maxRawBits(F, RadWidth), RadWidth);
+  Root = mkIte(mkBVUgt(Root, MaxRaw), MaxRaw, Root);
 
   SMTExprRef Res = mkBVExtract(F.Width - 1, 0, Root);
   // A negative operand has no real square root, and the zero-extension
@@ -1447,10 +1456,14 @@ std::string fpPow2Bits(bool Negative, int64_t K, unsigned AddDist,
 // backends restrict which native formats exist (bitwuzla rejects
 // nonstandard ones, cvc5's default build allows only Float32/Float64), and
 // those two are the universal floor wherever native FP exists at all.
-// Returns null when neither fits — the caller then computes in the BV
-// encoding and bit-bridges the result into the native sort.
+// Returns null when neither fits, or when the computation needs a native
+// round-to-away mode the backend lacks (MathSAT) — the caller then
+// computes in the BV encoding and bit-bridges the result into the native
+// sort.
 SMTSortRef nativeWideFPSortFor(SMTSolverImpl &S, unsigned SigWidth,
-                               uint64_t MaxExp) {
+                               uint64_t MaxExp, bool NeedsAway) {
+  if (NeedsAway && !S.supports(SolverFeature::NativeRoundToAway))
+    return SMTSortRef();
   static constexpr std::pair<unsigned, unsigned> Ladder[] = {{8, 23}, {11, 52}};
   for (auto [E, Sig] : Ladder)
     if (Sig >= SigWidth && (uint64_t(1) << (E - 1)) >= MaxExp + 3)
@@ -1486,6 +1499,10 @@ FPFXPParts fpToFXPParts(SMTSolverImpl &S, const SMTExprRef &Exp,
   SMTExprRef Val = Exp;
   unsigned SrcE = Src->getFPExponentWidth();
   unsigned SrcS = Src->getWidth() - 1 - SrcE;
+  // Wide's exponent is one bit wider than the source's, and its range
+  // math below and in bvWideFPSortFor runs in uint64_t.
+  fatalErrorIf(SrcE > 61, "Floating-point exponent is too wide for a "
+                          "fixed-point conversion");
   // Wide holds the widened source exactly (subnormals become normal), the
   // 2^FracBits scale without overflow, and the range bounds exactly.
   uint64_t MaxExp =
@@ -1494,7 +1511,9 @@ FPFXPParts fpToFXPParts(SMTSolverImpl &S, const SMTExprRef &Exp,
   FPEncoding Enc = FPEncoding::BV;
   SMTSortRef Wide;
   if (!Src->isBVFPSort()) {
-    Wide = nativeWideFPSortFor(S, WideSig, MaxExp);
+    Wide = nativeWideFPSortFor(S, WideSig, MaxExp,
+                               Mode == FXPRM::NearestTiesAwayFromZero ||
+                                   Mode == FXPRM::NearestTiesTowardPositive);
     if (Wide) {
       Enc = FPEncoding::Native;
     } else {
@@ -1550,6 +1569,7 @@ FPFXPParts fpToFXPParts(SMTSolverImpl &S, const SMTExprRef &Exp,
 SMTExprRef SMTSolverImpl::mkFXPToFP(const SMTExprRef &Exp, const SMTSortRef &To,
                                     RM R) {
   requireFXP(Exp);
+  requireOwned(To);
   fatalErrorIf(!To->isFPSort(), "Expected floating-point target sort");
   FXPFormat From = formatOf(Exp->Sort);
   unsigned WideSig = std::max(From.Width, 2u);
@@ -1565,7 +1585,7 @@ SMTExprRef SMTSolverImpl::mkFXPToFP(const SMTExprRef &Exp, const SMTSortRef &To,
   FPEncoding Enc = FPEncoding::BV;
   SMTSortRef Wide, RoundTo = To;
   if (!To->isBVFPSort()) {
-    Wide = nativeWideFPSortFor(*this, WideSig, MaxExp);
+    Wide = nativeWideFPSortFor(*this, WideSig, MaxExp, R == RM::ROUND_TO_AWAY);
     if (Wide)
       Enc = FPEncoding::Native;
     else
@@ -1597,6 +1617,7 @@ SMTExprRef SMTSolverImpl::mkFXPToFP(const SMTExprRef &Exp, const SMTSortRef &To,
 SMTExprRef SMTSolverImpl::mkFPToFXP(const SMTExprRef &Exp, const SMTSortRef &To,
                                     FXPRM Mode) {
   fatalErrorIf(!Exp->Sort->isFPSort(), "Expected floating-point expression");
+  requireOwned(To);
   requireFXPSort(To);
   FXPFormat Target = formatOf(To);
   // fp.to_sbv / fp.to_ubv always round toward zero, so any other mode is
@@ -1615,6 +1636,7 @@ SMTExprRef SMTSolverImpl::mkFPToFXP(const SMTExprRef &Exp, const SMTSortRef &To,
 SMTExprRef SMTSolverImpl::mkFPToFXPOverflow(const SMTExprRef &Exp,
                                             const SMTSortRef &To, FXPRM Mode) {
   fatalErrorIf(!Exp->Sort->isFPSort(), "Expected floating-point expression");
+  requireOwned(To);
   requireFXPSort(To);
   // Round before testing the range, so the predicate agrees with
   // mkFPToFXP: a value inside the target's range can round out of it, and
@@ -1626,6 +1648,7 @@ SMTExprRef SMTSolverImpl::mkFPToFXPOverflow(const SMTExprRef &Exp,
 SMTExprRef SMTSolverImpl::mkFPToFXPSat(const SMTExprRef &Exp,
                                        const SMTSortRef &To, FXPRM Mode) {
   fatalErrorIf(!Exp->Sort->isFPSort(), "Expected floating-point expression");
+  requireOwned(To);
   requireFXPSort(To);
   FXPFormat Target = formatOf(To);
   FPFXPParts P = fpToFXPParts(*this, Exp, Target, Mode);
@@ -1650,6 +1673,7 @@ SMTExprRef SMTSolverImpl::mkFPToFXPSat(const SMTExprRef &Exp,
 // ---------------------------------------------------------------------------
 
 SMTResult<FXPValue> SMTSolverImpl::getFXP(const SMTExprRef &Exp) {
+  requireOwned(Exp);
   requireFXP(Exp);
   SMTResult<std::string> Bits = getBVInBin(mkFXPToRawBV(Exp));
   if (!Bits)

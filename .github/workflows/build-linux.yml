@@ -11,11 +11,15 @@ on:
 jobs:
 
   build:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
     steps:
     - uses: actions/checkout@v4
     - name: Install Dependencies
-      run: sudo apt-get update && sudo apt-get install -y catch2 cmake linux-libc-dev ninja-build gperf doxygen pkg-config libgmp-dev libmpfr-dev
+      run: sudo apt-get update && sudo apt-get install -y cmake linux-libc-dev meson ninja-build gperf doxygen pkg-config libgmp-dev libmpfr-dev
 
       # Setup/cache dependencies
     - name: Cache deps
@@ -25,14 +29,14 @@ jobs:
         path: |
           build/deps
           build/_deps
-        key: ${{ runner.os }}-deps-${{ hashFiles('scripts/cmake/CamadaDependencies.cmake') }}
-        # Prefix fallback: a key change (solver version bump) restores the
-        # newest previous deps tree and only rebuilds what changed. Caveat:
-        # on a *downgrade*, the restored tree still holds the newer solver,
-        # which satisfies the minimum-version find and skips the download —
-        # delete the stale caches (gh cache delete) when downgrading.
-        restore-keys: |
-          ${{ runner.os }}-deps-
+        # The arm64 leg gets its own tree; x64 keeps the key master already
+        # caches under.
+        key: ${{ runner.os }}${{ runner.arch == 'ARM64' && '-ARM64' || '' }}-deps-${{ hashFiles('scripts/cmake/CamadaDependencies.cmake') }}
+        # No prefix fallback: an exact-key miss rebuilds every dependency from
+        # scratch. The fallback used to restore the newest previous tree, but a
+        # restored tree satisfies find_package and the minimum-version floor, so
+        # a recipe change underneath it went unnoticed and the stale build was
+        # linked instead.
 
     - name: Configure Camada
       run: cmake -S . -B build -GNinja -DCAMADA_ENABLE_REGRESSION=ON -DBUILD_SHARED_LIBS=OFF -DCAMADA_DOWNLOAD_DEPENDENCIES=ALL -DCAMADA_SOLVER_BITWUZLA_ENABLE=ON -DCAMADA_SOLVER_CVC5_ENABLE=ON -DCAMADA_SOLVER_MATHSAT_ENABLE=ON -DCAMADA_SOLVER_STP_ENABLE=ON -DCAMADA_SOLVER_YICES_ENABLE=ON -DCAMADA_SOLVER_Z3_ENABLE=ON -DENABLE_WARNINGS=ON -DENABLE_WERROR=ON -DCMAKE_INSTALL_PREFIX:PATH=$GITHUB_WORKSPACE/release -DCMAKE_BUILD_TYPE=Debug
@@ -40,5 +44,12 @@ jobs:
     - name: Build Camada
       run: cmake --build build --target install
 
+    # This leg links every backend statically, which is the only configuration
+    # where two bundled copies of one SAT engine collide. It is invisible at
+    # link time and the suite below does not reach the affected code path, so
+    # check the archives directly.
+    - name: Check for duplicate SAT engines
+      run: ./scripts/check-duplicate-sat-engines.py --verbose build
+
     - name: Run tests
-      run: ctest --test-dir build --output-on-failure
+      run: ctest --test-dir build --parallel 4 --output-on-failure

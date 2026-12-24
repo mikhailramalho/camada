@@ -38,9 +38,7 @@ void SMTSort::dump(std::string &Out) const {
   switch (Kind) {
   case SMTSortKind::Bool:
     Out = "kind: Bool\n";
-    Out += "width: " + std::to_string(getWidth()) +
-           ", solver: " + std::to_string(getWidthFromSolver()) + "\n";
-    return;
+    break;
   case SMTSortKind::Int:
     Out = "kind: Int\n\n";
     return;
@@ -49,15 +47,11 @@ void SMTSort::dump(std::string &Out) const {
     return;
   case SMTSortKind::BV:
     Out = "kind: Bitvector\n";
-    Out += "width: " + std::to_string(getWidth()) +
-           ", solver: " + std::to_string(getWidthFromSolver()) + "\n";
-    return;
+    break;
   case SMTSortKind::RM:
   case SMTSortKind::BVRM:
     Out = "kind: RoundingMode\n";
-    Out += "width: " + std::to_string(getWidth()) +
-           ", solver: " + std::to_string(getWidthFromSolver()) + "\n";
-    return;
+    break;
   case SMTSortKind::FP:
     Out = "kind: Floating-point\n";
     break;
@@ -258,6 +252,44 @@ bool SMTSort::operator==(SMTSort const &Other) const {
         }
       },
       Data, Other.Data);
+}
+
+std::string SMTSort::describe() const {
+  switch (Kind) {
+  case SMTSortKind::Bool:
+    return "Bool";
+  case SMTSortKind::Int:
+    return "Int";
+  case SMTSortKind::Real:
+    return "Real";
+  case SMTSortKind::BV:
+    return "(_ BitVec " + std::to_string(getWidth()) + ")";
+  case SMTSortKind::FP:
+  case SMTSortKind::BVFP:
+    return std::string(Kind == SMTSortKind::BVFP ? "BVFloat(" : "Float(") +
+           std::to_string(getFPExponentWidth()) + ", " +
+           std::to_string(getFPSignificandBits()) + ")";
+  case SMTSortKind::RM:
+    return "RoundingMode";
+  case SMTSortKind::BVRM:
+    return "BVRoundingMode";
+  case SMTSortKind::FXP:
+    return std::string(isFXPSignedSort() ? "SFXP(" : "UFXP(") +
+           std::to_string(getWidth() - getFXPFracBits()) + ", " +
+           std::to_string(getFXPFracBits()) + ")";
+  case SMTSortKind::Array:
+    return "(Array " + getIndexSort()->describe() + " " +
+           getElementSort()->describe() + ")";
+  case SMTSortKind::Tuple: {
+    std::string Out = "(Tuple";
+    for (const SMTSortRef &Field : getTupleElementSorts())
+      Out += " " + Field->describe();
+    return Out + ")";
+  }
+  case SMTSortKind::Function:
+    return "Function";
+  }
+  return "<unknown sort>";
 }
 
 } // namespace camada

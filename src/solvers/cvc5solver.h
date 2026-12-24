@@ -24,6 +24,7 @@
 
 #include <cstdint>
 #include <cvc5/cvc5.h>
+#include <optional>
 #include <string>
 
 #include "../camadaexpr.h"
@@ -45,8 +46,8 @@ public:
 
   unsigned getWidthFromSolver() const override;
 
-  void dump() const override;
   void dump(std::string &Out) const override;
+  using SMTSort::dump;
 }; // end class CVC5Sort
 
 class CVC5Expr : public SolverExpr<CVC5ContextRef, cvc5::Term> {
@@ -60,8 +61,8 @@ public:
   /// Comparison of Expr equality, not model equivalence.
   bool equal_to(SMTExpr const &Other) const override;
 
-  void dump() const override;
   void dump(std::string &Out) const override;
+  using SMTExpr::dump;
 }; // end class CVC5Expr
 
 class CVC5Solver : public SMTSolverImpl {
@@ -72,8 +73,8 @@ public:
 protected:
   cvc5::TermManager &termManager() { return Terms; }
   const cvc5::TermManager &termManager() const { return Terms; }
-  cvc5::Solver &context() { return Context; }
-  const cvc5::Solver &context() const { return Context; }
+  cvc5::Solver &context() { return *Context; }
+  const cvc5::Solver &context() const { return *Context; }
 
   void addConstraintImpl(const SMTExprRef &Exp) override;
 
@@ -368,6 +369,8 @@ protected:
   SMTExprRef mkArrayConstImpl(const SMTSortRef &IndexSort,
                               const SMTExprRef &InitValue) override;
 
+  bool nativeConstArrayAccepts(const SMTExprRef &InitValue) const override;
+
   CheckResult checkImpl() override;
 
   bool setTimeoutImpl(uint64_t Milliseconds) override;
@@ -378,10 +381,13 @@ protected:
   SMTResult<std::vector<SMTExprRef>> getUnsatAssumptionsImpl() override;
 
   void resetImpl() override;
+  bool renewSupport() const override { return true; }
+  void renewImpl() override;
   void pushImpl(unsigned nscopes) override;
   void popImpl(unsigned nscopes) override;
 
   std::string getSolverNameAndVersion() const override;
+  SolverKind getSolverKind() const override { return SolverKind::CVC5; }
 
   void dumpImpl(std::string &Out) override;
 
@@ -389,7 +395,9 @@ protected:
 
 private:
   cvc5::TermManager Terms;
-  cvc5::Solver Context;
+  // Optional so renew() can build a new solver at the same address, which
+  // the sorts and expressions made so far point to.
+  std::optional<cvc5::Solver> Context;
 
 }; // end class CVC5Solver
 

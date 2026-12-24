@@ -1,0 +1,907 @@
+diff --git a/include/bitwuzla/enums.h b/include/bitwuzla/enums.h
+index 29aade9e..1ce33b0b 100644
+--- a/include/bitwuzla/enums.h
++++ b/include/bitwuzla/enums.h
+@@ -1751,6 +1751,27 @@ enum ENUM(Kind)
+    *   * `bitwuzla::mk_term()`
+    */
+   EVALUE(FP_TO_UBV),
++  /*! Floating-point to IEEE 754 bit-vector.
++   *
++   * Returns the IEEE 754 bit pattern of the argument. A NaN maps to one
++   * canonical quiet NaN pattern, except for a term created via
++   * `FP_TO_FP_FROM_BV`, which returns its bit-vector argument unchanged
++   * (including NaN payloads). This is not part of the SMT-LIB standard.
++   *
++   * **SMT-LIB:** \c fp.to_ieee_bv (non-standard)
++   *
++   * **Number of Arguments:** 1
++   *
++   * **Arguments:** \f$\mathit{FP}_{es} \rightarrow BV_{e+s}\f$
++   *
++   * **Create with:**
++   * - **C**
++   *   * `bitwuzla_mk_term1()`
++   *   * `bitwuzla_mk_term()`
++   * - **C++**
++   *   * `bitwuzla::mk_term()`
++   */
++  EVALUE(FP_TO_IEEE_BV),
+ #if (!defined(NDEBUG) || defined(BITWUZLA_API_USE_C_ENUMS) \
+      || defined(BZLA_ENABLE_UNIT_TESTING))
+ #ifndef DOXYGEN_SKIP
+diff --git a/src/api/cpp/bitwuzla.cpp b/src/api/cpp/bitwuzla.cpp
+index ebc03206..44965ff4 100644
+--- a/src/api/cpp/bitwuzla.cpp
++++ b/src/api/cpp/bitwuzla.cpp
+@@ -177,7 +177,8 @@ static const std::unordered_map<bzla::RoundingMode, RoundingMode> s_rms =
+     _init_reverse(s_internal_rms);
+ 
+ // Kind::NUM_KINDS is only defined in debug builds
+-static constexpr size_t s_num_kinds = static_cast<size_t>(Kind::FP_TO_UBV) + 1;
++static constexpr size_t s_num_kinds =
++    static_cast<size_t>(Kind::FP_TO_IEEE_BV) + 1;
+ 
+ /**
+  * Map api node kind to internal node kind, indexed by api node kind.
+@@ -292,6 +293,7 @@ static constexpr auto s_internal_kinds = [] {
+       {Kind::FP_TO_FP_FROM_UBV, bzla::node::Kind::FP_TO_FP_FROM_UBV},
+       {Kind::FP_TO_SBV, bzla::node::Kind::FP_TO_SBV},
+       {Kind::FP_TO_UBV, bzla::node::Kind::FP_TO_UBV},
++      {Kind::FP_TO_IEEE_BV, bzla::node::Kind::FP_TO_IEEE_BV},
+   };
+   std::array<bzla::node::Kind, s_num_kinds> res{};
+   res.fill(bzla::node::Kind::NUM_KINDS);
+@@ -2498,6 +2500,7 @@ TermManager::mk_term(Kind kind,
+     case Kind::FP_IS_SUBNORMAL:
+     case Kind::FP_IS_ZERO:
+     case Kind::FP_NEG:
++    case Kind::FP_TO_IEEE_BV:
+       BITWUZLA_CHECK_MK_TERM_ARGC(kind, false, 1, args.size());
+       BITWUZLA_CHECK_MK_TERM_IDXC(kind, 0, indices.size());
+       switch (kind)
+diff --git a/src/api/rust/libbitwuzla-sys/prebuilt/bindings.rs b/src/api/rust/libbitwuzla-sys/prebuilt/bindings.rs
+index 625e43b1..8b09b8d3 100644
+--- a/src/api/rust/libbitwuzla-sys/prebuilt/bindings.rs
++++ b/src/api/rust/libbitwuzla-sys/prebuilt/bindings.rs
+@@ -121,7 +121,8 @@ pub const BITWUZLA_KIND_FP_TO_FP_FROM_SBV: BitwuzlaKind = 96;
+ pub const BITWUZLA_KIND_FP_TO_FP_FROM_UBV: BitwuzlaKind = 97;
+ pub const BITWUZLA_KIND_FP_TO_SBV: BitwuzlaKind = 98;
+ pub const BITWUZLA_KIND_FP_TO_UBV: BitwuzlaKind = 99;
+-pub const BITWUZLA_KIND_NUM_KINDS: BitwuzlaKind = 100;
++pub const BITWUZLA_KIND_FP_TO_IEEE_BV: BitwuzlaKind = 100;
++pub const BITWUZLA_KIND_NUM_KINDS: BitwuzlaKind = 101;
+ /// The term kind.
+ pub type BitwuzlaKind = ::std::os::raw::c_uint;
+ pub const BITWUZLA_OPT_LOGLEVEL: BitwuzlaOption = 0;
+diff --git a/src/api/rust/libbitwuzla-sys/prebuilt/rust_enums.rs b/src/api/rust/libbitwuzla-sys/prebuilt/rust_enums.rs
+index 75bdefa8..f93e4233 100644
+--- a/src/api/rust/libbitwuzla-sys/prebuilt/rust_enums.rs
++++ b/src/api/rust/libbitwuzla-sys/prebuilt/rust_enums.rs
+@@ -126,6 +126,7 @@ pub enum Kind {
+     FpToFpFromUbv = 97,
+     FpToSbv = 98,
+     FpToUbv = 99,
++    FpToIeeeBv = 100,
+ }
+ #[repr(u32)]
+ #[non_exhaustive]
+@@ -325,6 +326,7 @@ impl Kind {
+         Kind::FpToFpFromUbv,
+         Kind::FpToSbv,
+         Kind::FpToUbv,
++        Kind::FpToIeeeBv,
+     ];
+ }
+ 
+@@ -440,6 +442,7 @@ impl TryFrom<::libbitwuzla_sys::BitwuzlaKind> for Kind {
+             97 => Ok(Kind::FpToFpFromUbv),
+             98 => Ok(Kind::FpToSbv),
+             99 => Ok(Kind::FpToUbv),
++            100 => Ok(Kind::FpToIeeeBv),
+             _ => Err(value),
+         }
+     }
+diff --git a/src/api/rust/tests/api/enums.rs b/src/api/rust/tests/api/enums.rs
+index 59c3f48a..a5152081 100644
+--- a/src/api/rust/tests/api/enums.rs
++++ b/src/api/rust/tests/api/enums.rs
+@@ -103,6 +103,7 @@ fn kind_to_string_() {
+     assert_eq!(Kind::FpToFpFromUbv.to_string(), "FP_TO_FP_FROM_UBV");
+     assert_eq!(Kind::FpToSbv.to_string(), "FP_TO_SBV");
+     assert_eq!(Kind::FpToUbv.to_string(), "FP_TO_UBV");
++    assert_eq!(Kind::FpToIeeeBv.to_string(), "FP_TO_IEEE_BV");
+     // Every kind has a string representation.
+     for &kind in Kind::ALL {
+         assert!(!kind.to_string().is_empty());
+diff --git a/src/api/rust/tests/api/term.rs b/src/api/rust/tests/api/term.rs
+index f8655b2e..0626aad6 100644
+--- a/src/api/rust/tests/api/term.rs
++++ b/src/api/rust/tests/api/term.rs
+@@ -509,7 +509,8 @@ fn terms() {
+             | Kind::FpIsPos
+             | Kind::FpIsSubnormal
+             | Kind::FpIsZero
+-            | Kind::FpNeg => f.mk(kind, &[&fp_args[1]]),
++            | Kind::FpNeg
++            | Kind::FpToIeeeBv => f.mk(kind, &[&fp_args[1]]),
+ 
+             // FP Binary
+             Kind::FpEqual
+diff --git a/src/node/kind_info.cpp b/src/node/kind_info.cpp
+index 94bbeeba..6cac5afc 100644
+--- a/src/node/kind_info.cpp
++++ b/src/node/kind_info.cpp
+@@ -150,6 +150,7 @@ constexpr KindInfo::KindInfo()
+   init(Kind::FP_TO_FP_FROM_UBV, 2, 2, "FP_TO_FP_FROM_UBV", "to_fp_unsigned");
+   init(Kind::FP_TO_SBV, 2, 1, "FP_TO_SBV", "fp.to_sbv");
+   init(Kind::FP_TO_UBV, 2, 1, "FP_TO_UBV", "fp.to_ubv");
++  init(Kind::FP_TO_IEEE_BV, 1, 0, "FP_TO_IEEE_BV", "fp.to_ieee_bv");
+   init(Kind::FP_SYMFPU_RM, 1, 0, "FP_SYMFPU_RM", "fp.symfpu_rm");
+   init(Kind::FP_SYMFPU_EXP, 1, 0, "FP_SYMFPU_EXP", "fp.symfpu_exp");
+   init(Kind::FP_SYMFPU_INF, 1, 0, "FP_SYMFPU_INF", "fp.symfpu_inf");
+diff --git a/src/node/kind_info.h b/src/node/kind_info.h
+index fbe20e98..252ccec5 100644
+--- a/src/node/kind_info.h
++++ b/src/node/kind_info.h
+@@ -104,7 +104,7 @@ struct KindInfo
+   /** @return Whether given kind is a floating-point kind. */
+   static bool is_fp(Kind kind)
+   {
+-    return Kind::FP_ABS <= kind && kind <= Kind::FP_TO_UBV;
++    return Kind::FP_ABS <= kind && kind <= Kind::FP_TO_IEEE_BV;
+   }
+ 
+   /** @return Whether given kind is an array kind. */
+diff --git a/src/node/node_kind.h b/src/node/node_kind.h
+index b0c101fa..d455fb9a 100644
+--- a/src/node/node_kind.h
++++ b/src/node/node_kind.h
+@@ -128,6 +128,7 @@ enum class Kind : uint8_t
+   FP_TO_FP_FROM_UBV,  // ((_ to_fp_unsigned eb sb) RoundingMode (_ BitVec m))
+   FP_TO_SBV,          // ((_ fp.to_sbv m) RoundingMode (_ FloatingPoint eb sb))
+   FP_TO_UBV,          // ((_ fp.to_ubv m) RoundingMode (_ FloatingPoint eb sb))
++  FP_TO_IEEE_BV,      // (fp.to_ieee_bv (_ FloatingPoint eb sb))
+   // SymFPU internal representation of RM consts
+   FP_SYMFPU_RM,
+   // SymFPU internal FP components
+diff --git a/src/node/node_manager.cpp b/src/node/node_manager.cpp
+index 1c1c6de5..d4a0a46d 100644
+--- a/src/node/node_manager.cpp
++++ b/src/node/node_manager.cpp
+@@ -361,6 +361,8 @@ NodeManager::compute_type(Kind kind,
+                               children[2].type().bv_size() + 1);
+     case Kind::FP_TO_SBV:
+     case Kind::FP_TO_UBV: return d_tm->mk_bv_type(indices[0]);
++    case Kind::FP_TO_IEEE_BV:
++      return d_tm->mk_bv_type(children[0].type().fp_ieee_bv_size());
+ 
+     case Kind::FP_TO_FP_FROM_BV:
+     case Kind::FP_TO_FP_FROM_FP:
+@@ -512,6 +514,7 @@ NodeManager::check_type(Kind kind,
+     case Kind::FP_IS_POS:
+     case Kind::FP_IS_SUBNORMAL:
+     case Kind::FP_IS_ZERO:
++    case Kind::FP_TO_IEEE_BV:
+       if (!children[0].type().is_fp())
+       {
+         ss << kind << ": Expected floating point term at position 0";
+diff --git a/src/parser/smt2/parser.cpp b/src/parser/smt2/parser.cpp
+index a77bfb67..8bc575c6 100644
+--- a/src/parser/smt2/parser.cpp
++++ b/src/parser/smt2/parser.cpp
+@@ -2601,6 +2601,7 @@ Parser::close_term()
+     case Token::FP_TO_FP_UNSIGNED:
+     case Token::FP_TO_SBV:
+     case Token::FP_TO_UBV:
++    case Token::FP_TO_IEEE_BV:
+     case Token::REAL_DIV: res = close_term_fp(item); break;
+ 
+     case Token::EXISTS:
+@@ -3017,6 +3018,7 @@ Parser::close_term_fp(ParsedItem& item)
+     case Token::FP_SUB: kind = bitwuzla::Kind::FP_SUB; break;
+     case Token::FP_TO_SBV: kind = bitwuzla::Kind::FP_TO_SBV; break;
+     case Token::FP_TO_UBV: kind = bitwuzla::Kind::FP_TO_UBV; break;
++    case Token::FP_TO_IEEE_BV: kind = bitwuzla::Kind::FP_TO_IEEE_BV; break;
+     default: assert(false);
+   }
+   if (!pop_args(item, args))
+@@ -3661,7 +3663,8 @@ Parser::pop_args(const ParsedItem& item, std::vector<bitwuzla::Term>& args)
+     case Token::FP_IS_POS:
+     case Token::FP_IS_SUBNORMAL:
+     case Token::FP_IS_ZERO:
+-    case Token::FP_NEG: n_args = 1; break;
++    case Token::FP_NEG:
++    case Token::FP_TO_IEEE_BV: n_args = 1; break;
+ 
+     case Token::ARRAY_SELECT:
+     case Token::BV_ASHR:
+@@ -4068,6 +4071,7 @@ Parser::pop_args(const ParsedItem& item, std::vector<bitwuzla::Term>& args)
+     case Token::FP_REM:
+     case Token::FP_ABS:
+     case Token::FP_EQ:
++    case Token::FP_TO_IEEE_BV:
+       for (size_t i = 0, j = idx; i < n_args; ++i, ++j)
+       {
+         args[i] = take_term_arg(j);
+diff --git a/src/parser/smt2/symbol_table.cpp b/src/parser/smt2/symbol_table.cpp
+index c956a8c7..19fc9434 100644
+--- a/src/parser/smt2/symbol_table.cpp
++++ b/src/parser/smt2/symbol_table.cpp
+@@ -617,6 +617,7 @@ SymbolTable::init_fp_symbols()
+   insert(Token::FP_TO_FP_UNSIGNED);
+   insert(Token::FP_TO_SBV);
+   insert(Token::FP_TO_UBV);
++  insert(Token::FP_TO_IEEE_BV);
+   insert(Token::REAL_DIV);
+ }
+ 
+diff --git a/src/parser/smt2/token.cpp b/src/parser/smt2/token.cpp
+index 7273457f..0e774809 100644
+--- a/src/parser/smt2/token.cpp
++++ b/src/parser/smt2/token.cpp
+@@ -265,6 +265,7 @@ to_string(bzla::parser::smt2::Token token)
+     case Token::FP_TO_FP_UNSIGNED: return "to_fp_unsigned";
+     case Token::FP_TO_SBV: return "fp.to_sbv";
+     case Token::FP_TO_UBV: return "fp.to_ubv";
++    case Token::FP_TO_IEEE_BV: return "fp.to_ieee_bv";
+     // Reals
+     case Token::REAL_DIV: return "/";
+   }
+diff --git a/src/parser/smt2/token.h b/src/parser/smt2/token.h
+index 27efcf17..dccb1d8a 100644
+--- a/src/parser/smt2/token.h
++++ b/src/parser/smt2/token.h
+@@ -288,6 +288,7 @@ enum class Token
+   FP_TO_FP_UNSIGNED,
+   FP_TO_SBV,
+   FP_TO_UBV,
++  FP_TO_IEEE_BV,
+ 
+   /* Reals (for to_fp conversion) ----------------------------------------- */
+   REAL_DIV = static_cast<int32_t>(TokenClass::REALS),
+diff --git a/src/printer/smt2_printer.cpp b/src/printer/smt2_printer.cpp
+index 2ad942d6..46440ee4 100644
+--- a/src/printer/smt2_printer.cpp
++++ b/src/printer/smt2_printer.cpp
+@@ -502,6 +502,7 @@ Smt2Printer::print(std::ostream& os,
+         case Kind::FP_RTI:
+         case Kind::FP_SQRT:
+         case Kind::FP_SUB:
++        case Kind::FP_TO_IEEE_BV:
+         case Kind::FP_SYMFPU_RM:
+         case Kind::FP_SYMFPU_EXP:
+         case Kind::FP_SYMFPU_INF:
+diff --git a/src/rewrite/evaluator.cpp b/src/rewrite/evaluator.cpp
+index 2f0faa28..581fd6de 100644
+--- a/src/rewrite/evaluator.cpp
++++ b/src/rewrite/evaluator.cpp
+@@ -134,6 +134,8 @@ Evaluator::evaluate(NodeManager& nm,
+     case Kind::FP_SQRT:
+       return nm.mk_value(values[1].value<FloatingPoint>().fpsqrt(
+           values[0].value<RoundingMode>()));
++    case Kind::FP_TO_IEEE_BV:
++      return nm.mk_value(values[0].value<FloatingPoint>().as_bv());
+     case Kind::FP_TO_FP_FROM_BV:
+       return nm.mk_value(
+           FloatingPoint(indices[0], indices[1], values[0].value<BitVector>()));
+diff --git a/src/rewrite/rewriter.cpp b/src/rewrite/rewriter.cpp
+index 06e325a0..80768512 100644
+--- a/src/rewrite/rewriter.cpp
++++ b/src/rewrite/rewriter.cpp
+@@ -11,6 +11,7 @@
+ #include "rewrite/rewriter.h"
+ 
+ #include "env.h"
++#include "fp/floating_point.h"
+ #include "node/node_kind.h"
+ #include "node/node_manager.h"
+ #include "node/node_ref_vector.h"
+@@ -630,6 +631,7 @@ Rewriter::_rewrite(const Node& node)
+ 
+     case node::Kind::FP_TO_SBV: res = rewrite_fp_to_sbv(n); break;
+     case node::Kind::FP_TO_UBV: res = rewrite_fp_to_ubv(n); break;
++    case node::Kind::FP_TO_IEEE_BV: res = rewrite_fp_to_ieee_bv(n); break;
+ 
+     // No rewrites for FP SymFPU representation of RM consts
+     case node::Kind::FP_SYMFPU_RM:
+@@ -1065,6 +1067,10 @@ Rewriter::_eval(const Node& node)
+       std::tie(res, kind) =
+           RewriteRule<RewriteRuleKind::FP_TO_UBV_EVAL>::apply(*this, node);
+       break;
++    case node::Kind::FP_TO_IEEE_BV:
++      std::tie(res, kind) =
++          RewriteRule<RewriteRuleKind::FP_TO_IEEE_BV_EVAL>::apply(*this, node);
++      break;
+ 
+       // There are no rewrites for constant arrays.
+       // case node::Kind::CONST_ARRAY: res = n; break;
+@@ -1991,6 +1997,14 @@ Rewriter::rewrite_fp_to_fp_from_bv(const Node& node)
+ 
+   if (d_level >= 1)
+   {
++    // Do not fold NaN patterns other than the canonical one, else
++    // FP_TO_IEEE_BV_FROM_BV cannot restore the original bits.
++    if (node[0].is_value())
++    {
++      const BitVector& bv = node[0].value<BitVector>();
++      FloatingPoint fp(node.index(0), node.index(1), bv);
++      if (fp.fpisnan() && fp.as_bv() != bv) goto DONE;
++    }
+     BZLA_APPLY_RW_RULE(FP_TO_FP_FROM_BV_EVAL);
+   }
+ 
+@@ -2073,6 +2087,22 @@ DONE:
+   return res;
+ }
+ 
++Node
++Rewriter::rewrite_fp_to_ieee_bv(const Node& node)
++{
++  RewriteRuleKind kind;
++  Node res = node;
++
++  BZLA_APPLY_RW_RULE(FP_TO_IEEE_BV_FROM_BV);
++  if (d_level >= 1)
++  {
++    BZLA_APPLY_RW_RULE(FP_TO_IEEE_BV_EVAL);
++  }
++
++DONE:
++  return res;
++}
++
+ BZLA_ELIM_KIND_IMPL(fp_equal, FP_EQUAL_ELIM)
+ BZLA_ELIM_KIND_IMPL(fp_fp, FP_FP_ELIM)
+ BZLA_ELIM_KIND_IMPL(fp_gt, FP_GT_ELIM)
+@@ -2443,6 +2473,8 @@ operator<<(std::ostream& out, RewriteRuleKind kind)
+     CASE(FP_TO_FP_FROM_UBV_EVAL);
+     CASE(FP_TO_SBV_EVAL);
+     CASE(FP_TO_UBV_EVAL);
++    CASE(FP_TO_IEEE_BV_FROM_BV);
++    CASE(FP_TO_IEEE_BV_EVAL);
+     CASE(FP_EQUAL_ELIM);
+     CASE(FP_FP_ELIM);
+     CASE(FP_GEQ_ELIM);
+diff --git a/src/rewrite/rewriter.h b/src/rewrite/rewriter.h
+index ce43d8f4..2ffd63bf 100644
+--- a/src/rewrite/rewriter.h
++++ b/src/rewrite/rewriter.h
+@@ -326,6 +326,7 @@ class Rewriter
+   Node rewrite_fp_to_fp_from_ubv(const Node& node);
+   Node rewrite_fp_to_sbv(const Node& node);
+   Node rewrite_fp_to_ubv(const Node& node);
++  Node rewrite_fp_to_ieee_bv(const Node& node);
+ 
+   /* Array --------------------------------------- */
+   Node rewrite_select(const Node& node);
+@@ -848,6 +849,12 @@ enum class RewriteRuleKind
+   // Level 1+
+   FP_TO_UBV_EVAL,
+ 
++  //// fp.to_ieee_bv
++  // Level 0+
++  FP_TO_IEEE_BV_FROM_BV,
++  // Level 1+
++  FP_TO_IEEE_BV_EVAL,
++
+   //// Elimination rules
+   // Level 0+
+   FP_EQUAL_ELIM,
+diff --git a/src/rewrite/rewrites_fp.cpp b/src/rewrite/rewrites_fp.cpp
+index af152c19..e1585f83 100644
+--- a/src/rewrite/rewrites_fp.cpp
++++ b/src/rewrite/rewrites_fp.cpp
+@@ -828,6 +828,44 @@ RewriteRule<RewriteRuleKind::FP_TO_UBV_EVAL>::_apply(Rewriter& rewriter,
+   return rewriter.nm().mk_value(*res);
+ }
+ 
++/* fp.to_ieee_bv ------------------------------------------------------------ */
++
++/**
++ * match:  (fp.to_ieee_bv ((_ to_fp e s) a)), with a of size e + s
++ * result: a
++ *
++ * This deliberately breaks functional consistency on NaN: two equal NaN terms
++ * can map to different bit patterns, e.g., (fp.to_ieee_bv x) yields the
++ * canonical NaN while (fp.to_ieee_bv ((_ to_fp e s) a)) yields a. This keeps
++ * the bits of a NaN that was reinterpreted from a bit-vector, as in C code
++ * that copies bits through a float.
++ */
++template <>
++Node
++RewriteRule<RewriteRuleKind::FP_TO_IEEE_BV_FROM_BV>::_apply(Rewriter& rewriter,
++                                                            const Node& node)
++{
++  (void) rewriter;
++  assert(node.num_children() == 1);
++  if (node[0].kind() != Kind::FP_TO_FP_FROM_BV) return node;
++  assert(node[0][0].type() == node.type());
++  return node[0][0];
++}
++
++/**
++ * Constant folding, matches when operand is a value. NaN yields the canonical
++ * NaN bit pattern.
++ */
++template <>
++Node
++RewriteRule<RewriteRuleKind::FP_TO_IEEE_BV_EVAL>::_apply(Rewriter& rewriter,
++                                                         const Node& node)
++{
++  assert(node.num_children() == 1);
++  if (!node[0].is_value()) return node;
++  return rewriter.nm().mk_value(node[0].value<FloatingPoint>().as_bv());
++}
++
+ /* --- Elimination Rules ---------------------------------------------------- */
+ 
+ template <>
+diff --git a/src/rewrite/rewrites_fp.h b/src/rewrite/rewrites_fp.h
+index c94472bb..09f8f03f 100644
+--- a/src/rewrite/rewrites_fp.h
++++ b/src/rewrite/rewrites_fp.h
+@@ -241,6 +241,15 @@ template <>
+ Node RewriteRule<RewriteRuleKind::FP_TO_UBV_EVAL>::_apply(Rewriter& rewriter,
+                                                           const Node& node);
+ 
++/* fp.to_ieee_bv ------------------------------------------------------------ */
++
++template <>
++Node RewriteRule<RewriteRuleKind::FP_TO_IEEE_BV_FROM_BV>::_apply(
++    Rewriter& rewriter, const Node& node);
++template <>
++Node RewriteRule<RewriteRuleKind::FP_TO_IEEE_BV_EVAL>::_apply(
++    Rewriter& rewriter, const Node& node);
++
+ /* --- Elimination Rules ---------------------------------------------------- */
+ 
+ template <>
+diff --git a/src/solver/bv/aig_bitblaster.cpp b/src/solver/bv/aig_bitblaster.cpp
+index 026433b9..6d743501 100644
+--- a/src/solver/bv/aig_bitblaster.cpp
++++ b/src/solver/bv/aig_bitblaster.cpp
+@@ -107,6 +107,7 @@ AigBitblaster::bitblast(const Node& t)
+         // Bit-vector abstractions
+         case Kind::FP_TO_SBV:
+         case Kind::FP_TO_UBV:
++        case Kind::FP_TO_IEEE_BV:
+         // Both
+         case Kind::SELECT:
+         case Kind::APPLY:
+diff --git a/src/solver/bv/bv_solver.cpp b/src/solver/bv/bv_solver.cpp
+index c325108c..a0b73309 100644
+--- a/src/solver/bv/bv_solver.cpp
++++ b/src/solver/bv/bv_solver.cpp
+@@ -43,8 +43,8 @@ BvSolver::is_leaf(const Node& term)
+          || k == Kind::FP_EQUAL || k == Kind::FP_LEQ
+          || k == Kind::FP_LT
+          // FP to BV conversion
+-         || k == Kind::FP_TO_SBV
+-         || k == Kind::FP_TO_UBV
++         || k == Kind::FP_TO_SBV || k == Kind::FP_TO_UBV
++         || k == Kind::FP_TO_IEEE_BV
+          // FP SymFPU components
+          || k == Kind::FP_SYMFPU_RM || k == Kind::FP_SYMFPU_EXP
+          || k == Kind::FP_SYMFPU_SIG || k == Kind::FP_SYMFPU_SIGN
+diff --git a/src/solver/fp/fp_solver.cpp b/src/solver/fp/fp_solver.cpp
+index eae21da2..4d8e3a06 100644
+--- a/src/solver/fp/fp_solver.cpp
++++ b/src/solver/fp/fp_solver.cpp
+@@ -33,10 +33,10 @@ FpSolver::is_theory_leaf(const Node& term)
+          || k == Kind::FP_IS_SUBNORMAL || k == Kind::FP_IS_ZERO
+          || k == Kind::FP_EQUAL || k == Kind::FP_LEQ || k == Kind::FP_LT
+          || k == Kind::FP_TO_SBV || k == Kind::FP_TO_UBV
+-         || k == Kind::FP_SYMFPU_EXP || k == Kind::FP_SYMFPU_SIG
+-         || k == Kind::FP_SYMFPU_SIGN || k == Kind::FP_SYMFPU_INF
+-         || k == Kind::FP_SYMFPU_NAN || k == Kind::FP_SYMFPU_ZERO
+-         || k == Kind::FP_SYMFPU_RM
++         || k == Kind::FP_TO_IEEE_BV || k == Kind::FP_SYMFPU_EXP
++         || k == Kind::FP_SYMFPU_SIG || k == Kind::FP_SYMFPU_SIGN
++         || k == Kind::FP_SYMFPU_INF || k == Kind::FP_SYMFPU_NAN
++         || k == Kind::FP_SYMFPU_ZERO || k == Kind::FP_SYMFPU_RM
+          || (k == Kind::EQUAL
+              && (term[0].type().is_fp() || term[0].type().is_rm()));
+ }
+diff --git a/src/solver/fp/word_blaster.cpp b/src/solver/fp/word_blaster.cpp
+index 65ea8eea..6d81e2b8 100644
+--- a/src/solver/fp/word_blaster.cpp
++++ b/src/solver/fp/word_blaster.cpp
+@@ -69,6 +69,12 @@ WordBlaster::word_blast(const Node& node)
+ {
+   assert(!node.is_null());
+   node::Kind kind = node.kind();
++  // The IEEE bit-vector of a floating-point term is its packed word-blasted
++  // representation (NaN is packed as the canonical NaN).
++  if (kind == node::Kind::FP_TO_IEEE_BV)
++  {
++    return word_blast(node[0]);
++  }
+   {
+     auto it = d_internal->d_packed_float_map.find(node);
+     if (it != d_internal->d_packed_float_map.end())
+@@ -125,6 +131,10 @@ WordBlaster::is_word_blasted(const Node& node) const
+ {
+   node::Kind kind = node.kind();
+ 
++  if (kind == node::Kind::FP_TO_IEEE_BV)
++  {
++    return is_word_blasted(node[0]);
++  }
+   {
+     auto it = d_internal->d_packed_float_map.find(node);
+     if (it != d_internal->d_packed_float_map.end())
+diff --git a/src/solver/solver_engine.cpp b/src/solver/solver_engine.cpp
+index 25fa49ce..5f84f0e6 100644
+--- a/src/solver/solver_engine.cpp
++++ b/src/solver/solver_engine.cpp
+@@ -825,6 +825,7 @@ SolverEngine::_value(const Node& term)
+         case Kind::FP_IS_ZERO:
+         case Kind::FP_LEQ:
+         case Kind::FP_LT:
++        case Kind::FP_TO_IEEE_BV:
+           // During solving we use the current value in the bit-vector
+           // abstraction.
+           if (registered(cur))
+diff --git a/test/python/test_api.py b/test/python/test_api.py
+index 67ec7cf8..7c2f45b0 100644
+--- a/test/python/test_api.py
++++ b/test/python/test_api.py
+@@ -122,6 +122,7 @@ def test_kind_to_string():
+     assert str(Kind.FP_TO_FP_FROM_UBV) == 'FP_TO_FP_FROM_UBV'
+     assert str(Kind.FP_TO_SBV) == 'FP_TO_SBV'
+     assert str(Kind.FP_TO_UBV) == 'FP_TO_UBV'
++    assert str(Kind.FP_TO_IEEE_BV) == 'FP_TO_IEEE_BV'
+ 
+ # ----------------------------------------------------------------------------
+ # RoundingMode
+@@ -1779,7 +1780,8 @@ def test_terms(tm):
+            or kind == Kind.FP_IS_POS \
+            or kind == Kind.FP_IS_SUBNORMAL \
+            or kind == Kind.FP_IS_ZERO \
+-           or kind == Kind.FP_NEG:
++           or kind == Kind.FP_NEG \
++           or kind == Kind.FP_TO_IEEE_BV:
+                term = tm.mk_term(kind, [fp_args[1]])
+                break
+ 
+diff --git a/test/regress/get-value/fp_to_ieee_bv.expect b/test/regress/get-value/fp_to_ieee_bv.expect
+new file mode 100644
+index 00000000..44c4e444
+--- /dev/null
++++ b/test/regress/get-value/fp_to_ieee_bv.expect
+@@ -0,0 +1,7 @@
++sat
++(
++  (x (fp #b0 #b10000000 #b00000000000000000000000))
++  ((fp.to_ieee_bv y) #b0111111000000000)
++  ((fp.to_ieee_bv (fp.add RNE x x)) #b01000000100000000000000000000000)
++  ((fp.to_ieee_bv ((_ to_fp 8 24) b)) #b01111111101111111111111111111111)
++)
+diff --git a/test/regress/get-value/fp_to_ieee_bv.smt2 b/test/regress/get-value/fp_to_ieee_bv.smt2
+new file mode 100644
+index 00000000..9d5ed75d
+--- /dev/null
++++ b/test/regress/get-value/fp_to_ieee_bv.smt2
+@@ -0,0 +1,12 @@
++(set-logic QF_BVFP)
++(set-info :status sat)
++(set-option :produce-models true)
++(declare-const x (_ FloatingPoint 8 24))
++(declare-const y (_ FloatingPoint 5 11))
++(declare-const b (_ BitVec 32))
++(assert (= (fp.to_ieee_bv x) #x40000000))
++(assert (fp.isNaN y))
++(assert (fp.isNaN ((_ to_fp 8 24) b)))
++(assert (= b #x7fbfffff))
++(check-sat)
++(get-value (x (fp.to_ieee_bv y) (fp.to_ieee_bv (fp.add RNE x x)) (fp.to_ieee_bv ((_ to_fp 8 24) b))))
+diff --git a/test/regress/meson.build b/test/regress/meson.build
+index 1e374ee6..744ccd66 100644
+--- a/test/regress/meson.build
++++ b/test/regress/meson.build
+@@ -50,6 +50,7 @@ tests_smt2 = [
+   ['get-value/fp_rational.smt2'],
+   ['get-value/fp_real.smt2'],
+   ['get-value/fp_regr9.smt2'],
++  ['get-value/fp_to_ieee_bv.smt2'],
+   ['get-value/murxla-591d266d25a87fa6.min.smt2'],
+   ## options
+   ['options/set_option_bool_value_case.smt2'],
+@@ -1647,6 +1648,14 @@ tests_smt2 = [
+   ['solver/fp/fp_sort.smt2'],
+   ['solver/fp/fp_to_bv_fold.smt2'],
+   ['solver/fp/fp_to_fp.smt2'],
++  ['solver/fp/fp_to_ieee_bv_const.smt2'],
++  ['solver/fp/fp_to_ieee_bv_const.smt2', ['-rwl', '0']],
++  ['solver/fp/fp_to_ieee_bv_nan_bits.smt2'],
++  ['solver/fp/fp_to_ieee_bv_nan_bits.smt2', ['-rwl', '0', '--preprocess=false']],
++  ['solver/fp/fp_to_ieee_bv_roundtrip16.smt2'],
++  ['solver/fp/fp_to_ieee_bv_roundtrip16.smt2', ['--preprocess=false']],
++  ['solver/fp/fp_to_ieee_bv_roundtrip32.smt2'],
++  ['solver/fp/fp_to_ieee_bv_roundtrip32.smt2', ['--preprocess=false']],
+   ['solver/fp/fp_to_sbv1_1.smt2'],
+   ['solver/fp/fp_to_sbv1_2.smt2'],
+   ['solver/fp/fp_to_sbv1_3.smt2'],
+diff --git a/test/regress/solver/fp/fp_to_ieee_bv_const.smt2 b/test/regress/solver/fp/fp_to_ieee_bv_const.smt2
+new file mode 100644
+index 00000000..6bc69584
+--- /dev/null
++++ b/test/regress/solver/fp/fp_to_ieee_bv_const.smt2
+@@ -0,0 +1,22 @@
++(set-logic QF_BVFP)
++(set-info :status unsat)
++(assert (or
++  ; Float16
++  (distinct (fp.to_ieee_bv (fp #b0 #b01111 #b0000000000)) #x3c00)
++  (distinct (fp.to_ieee_bv (fp #b0 #b00000 #b0000000001)) #x0001)
++  (distinct (fp.to_ieee_bv (_ +zero 5 11)) #x0000)
++  (distinct (fp.to_ieee_bv (_ -zero 5 11)) #x8000)
++  (distinct (fp.to_ieee_bv (_ +oo 5 11)) #x7c00)
++  (distinct (fp.to_ieee_bv (_ -oo 5 11)) #xfc00)
++  (distinct (fp.to_ieee_bv (_ NaN 5 11)) #x7e00)
++  ; NaN literals map to the canonical NaN
++  (distinct (fp.to_ieee_bv (fp #b1 #b11111 #b0000000001)) #x7e00)
++  ; Float32
++  (distinct (fp.to_ieee_bv (fp #b0 #b01111111 #b10000000000000000000000)) #x3fc00000)
++  (distinct (fp.to_ieee_bv (fp #b1 #b00000000 #b00000000000000000000001)) #x80000001)
++  (distinct (fp.to_ieee_bv (_ +zero 8 24)) #x00000000)
++  (distinct (fp.to_ieee_bv (_ -zero 8 24)) #x80000000)
++  (distinct (fp.to_ieee_bv (_ +oo 8 24)) #x7f800000)
++  (distinct (fp.to_ieee_bv (_ -oo 8 24)) #xff800000)
++  (distinct (fp.to_ieee_bv (_ NaN 8 24)) #x7fc00000)))
++(check-sat)
+diff --git a/test/regress/solver/fp/fp_to_ieee_bv_nan_bits.smt2 b/test/regress/solver/fp/fp_to_ieee_bv_nan_bits.smt2
+new file mode 100644
+index 00000000..6082ab71
+--- /dev/null
++++ b/test/regress/solver/fp/fp_to_ieee_bv_nan_bits.smt2
+@@ -0,0 +1,7 @@
++(set-logic QF_BVFP)
++(set-info :status unsat)
++(declare-const b (_ BitVec 32))
++; A NaN bit pattern reinterpreted as a float keeps its payload.
++(assert (= b #x7f800001))
++(assert (distinct (fp.to_ieee_bv ((_ to_fp 8 24) b)) b))
++(check-sat)
+diff --git a/test/regress/solver/fp/fp_to_ieee_bv_roundtrip16.smt2 b/test/regress/solver/fp/fp_to_ieee_bv_roundtrip16.smt2
+new file mode 100644
+index 00000000..efd51a79
+--- /dev/null
++++ b/test/regress/solver/fp/fp_to_ieee_bv_roundtrip16.smt2
+@@ -0,0 +1,9 @@
++(set-logic QF_BVFP)
++(set-info :status unsat)
++(declare-const b (_ BitVec 16))
++(declare-const x (_ FloatingPoint 5 11))
++(assert (not (fp.isNaN x)))
++(assert (or
++  (not (= ((_ to_fp 5 11) (fp.to_ieee_bv x)) x))
++  (and (= ((_ to_fp 5 11) b) x) (distinct (fp.to_ieee_bv x) b))))
++(check-sat)
+diff --git a/test/regress/solver/fp/fp_to_ieee_bv_roundtrip32.smt2 b/test/regress/solver/fp/fp_to_ieee_bv_roundtrip32.smt2
+new file mode 100644
+index 00000000..aeabdfbc
+--- /dev/null
++++ b/test/regress/solver/fp/fp_to_ieee_bv_roundtrip32.smt2
+@@ -0,0 +1,9 @@
++(set-logic QF_BVFP)
++(set-info :status unsat)
++(declare-const b (_ BitVec 32))
++(declare-const x (_ FloatingPoint 8 24))
++(assert (not (fp.isNaN x)))
++(assert (or
++  (not (= ((_ to_fp 8 24) (fp.to_ieee_bv x)) x))
++  (and (= ((_ to_fp 8 24) b) x) (distinct (fp.to_ieee_bv x) b))))
++(check-sat)
+diff --git a/test/unit/api/test_api.cpp b/test/unit/api/test_api.cpp
+index 05187526..365707de 100644
+--- a/test/unit/api/test_api.cpp
++++ b/test/unit/api/test_api.cpp
+@@ -275,6 +275,8 @@ TEST_F(TestApi, kind_to_string)
+             std::string("FP_TO_SBV"));
+   ASSERT_EQ(std::to_string(bitwuzla::Kind::FP_TO_UBV),
+             std::string("FP_TO_UBV"));
++  ASSERT_EQ(std::to_string(bitwuzla::Kind::FP_TO_IEEE_BV),
++            std::string("FP_TO_IEEE_BV"));
+ }
+ 
+ /* -------------------------------------------------------------------------- */
+@@ -1777,6 +1779,60 @@ TEST_F(TestApi, simplify_term)
+             fpabs);
+ }
+ 
++TEST_F(TestApi, fp_to_ieee_bv)
++{
++  bitwuzla::Sort fp16 = d_tm.mk_fp_sort(5, 11);
++  bitwuzla::Sort bv16 = d_tm.mk_bv_sort(16);
++  bitwuzla::Term x    = d_tm.mk_const(d_fp_sort32, "x");
++  bitwuzla::Term b    = d_tm.mk_const(bv16, "b");
++
++  bitwuzla::Term t = d_tm.mk_term(bitwuzla::Kind::FP_TO_IEEE_BV, {x});
++  ASSERT_EQ(t.sort(), d_tm.mk_bv_sort(32));
++  ASSERT_THROW(d_tm.mk_term(bitwuzla::Kind::FP_TO_IEEE_BV, {x, x}),
++               bitwuzla::Exception);
++  ASSERT_THROW(d_tm.mk_term(bitwuzla::Kind::FP_TO_IEEE_BV, {b}),
++               bitwuzla::Exception);
++  ASSERT_THROW(d_tm.mk_term(bitwuzla::Kind::FP_TO_IEEE_BV, {x}, {1}),
++               bitwuzla::Exception);
++
++  bitwuzla::Bitwuzla bitwuzla(d_tm);
++  // Constant folding, NaN maps to the canonical quiet NaN.
++  ASSERT_EQ(bitwuzla.simplify(
++                d_tm.mk_term(bitwuzla::Kind::FP_TO_IEEE_BV, {d_fp_nan32})),
++            d_tm.mk_bv_value(d_tm.mk_bv_sort(32),
++                             "01111111110000000000000000000000"));
++  // Bits reinterpreted as float come back unchanged, NaN payloads included.
++  bitwuzla::Term from_bv =
++      d_tm.mk_term(bitwuzla::Kind::FP_TO_FP_FROM_BV, {b}, {5, 11});
++  ASSERT_EQ(
++      bitwuzla.simplify(d_tm.mk_term(bitwuzla::Kind::FP_TO_IEEE_BV, {from_bv})),
++      b);
++  bitwuzla::Term nan_bits = d_tm.mk_bv_value(bv16, "0111110000000001");
++  ASSERT_EQ(bitwuzla.simplify(d_tm.mk_term(
++                bitwuzla::Kind::FP_TO_IEEE_BV,
++                {d_tm.mk_term(
++                    bitwuzla::Kind::FP_TO_FP_FROM_BV, {nan_bits}, {5, 11})})),
++            nan_bits);
++
++  // Model values.
++  bitwuzla::Options options;
++  options.set(bitwuzla::Option::PRODUCE_MODELS, true);
++  bitwuzla::Bitwuzla bzla(d_tm, options);
++  bitwuzla::Term y = d_tm.mk_const(fp16, "y");
++  bzla.assert_formula(
++      d_tm.mk_term(bitwuzla::Kind::EQUAL,
++                   {t,
++                    d_tm.mk_bv_value(d_tm.mk_bv_sort(32),
++                                     "01000000000000000000000000000000")}));
++  bzla.assert_formula(d_tm.mk_term(bitwuzla::Kind::FP_IS_NAN, {y}));
++  ASSERT_EQ(bzla.check_sat(), bitwuzla::Result::SAT);
++  ASSERT_EQ(bzla.get_value(x).value<std::string>(),
++            "01000000000000000000000000000000");
++  ASSERT_EQ(bzla.get_value(d_tm.mk_term(bitwuzla::Kind::FP_TO_IEEE_BV, {y}))
++                .value<std::string>(),
++            "0111111000000000");
++}
++
+ TEST_F(TestApi, check_sat)
+ {
+   bitwuzla::Bitwuzla bitwuzla(d_tm);
+@@ -3296,6 +3352,7 @@ TEST_F(TestApi, terms)
+       case bitwuzla::Kind::FP_IS_SUBNORMAL:
+       case bitwuzla::Kind::FP_IS_ZERO:
+       case bitwuzla::Kind::FP_NEG:
++      case bitwuzla::Kind::FP_TO_IEEE_BV:
+         term = d_tm.mk_term(kind, {fp_args[1]});
+         break;
+ 
+diff --git a/test/unit/api/test_capi.cpp b/test/unit/api/test_capi.cpp
+index c77a4f0e..4ab69654 100644
+--- a/test/unit/api/test_capi.cpp
++++ b/test/unit/api/test_capi.cpp
+@@ -442,6 +442,8 @@ TEST_F(TestCApi, kind_to_string)
+             std::string("BITWUZLA_KIND_FP_TO_SBV"));
+   ASSERT_EQ(bitwuzla_kind_to_string(BITWUZLA_KIND_FP_TO_UBV),
+             std::string("BITWUZLA_KIND_FP_TO_UBV"));
++  ASSERT_EQ(bitwuzla_kind_to_string(BITWUZLA_KIND_FP_TO_IEEE_BV),
++            std::string("BITWUZLA_KIND_FP_TO_IEEE_BV"));
+   ASSERT_DEATH(bitwuzla_kind_to_string(BITWUZLA_KIND_NUM_KINDS),
+                std::string("invalid term kind"));
+ }
+@@ -5695,6 +5697,7 @@ TEST_F(TestCApi, terms)
+       case BITWUZLA_KIND_FP_IS_SUBNORMAL:
+       case BITWUZLA_KIND_FP_IS_ZERO:
+       case BITWUZLA_KIND_FP_NEG:
++      case BITWUZLA_KIND_FP_TO_IEEE_BV:
+         term = bitwuzla_mk_term1(d_tm, kind, fp_args[1]);
+         break;
+ 
+diff --git a/test/unit/node/test_node_manager.cpp b/test/unit/node/test_node_manager.cpp
+index 0ca4fb10..f917dee0 100644
+--- a/test/unit/node/test_node_manager.cpp
++++ b/test/unit/node/test_node_manager.cpp
+@@ -349,6 +349,8 @@ TEST_F(TestNodeManager, check_type)
+ 
+   ASSERT_EQ(nm.mk_node(Kind::FP_TO_FP_FROM_BV, {bv_const1}, {8, 24}).type(),
+             nm.mk_fp_type(8, 24));
++  ASSERT_EQ(nm.mk_node(Kind::FP_TO_IEEE_BV, {fp_const1}).type(),
++            nm.mk_bv_type(fp_type.fp_ieee_bv_size()));
+ 
+   for (auto kind : {Kind::FP_EQUAL, Kind::FP_LEQ, Kind::FP_LT})
+   {
+diff --git a/test/unit/printer/test_smt2_printer.cpp b/test/unit/printer/test_smt2_printer.cpp
+index 700bc40a..c4954bd9 100644
+--- a/test/unit/printer/test_smt2_printer.cpp
++++ b/test/unit/printer/test_smt2_printer.cpp
+@@ -497,6 +497,11 @@ TEST_F(TestPrinter, print_fp_is_zero)
+ 
+ TEST_F(TestPrinter, print_fp_neg) { test_unary(Kind::FP_NEG, d_type_fp); }
+ 
++TEST_F(TestPrinter, print_fp_to_ieee_bv)
++{
++  test_unary(Kind::FP_TO_IEEE_BV, d_type_fp);
++}
++
+ TEST_F(TestPrinter, print_fp_to_fp_from_bv)
+ {
+   test_unary_indexed(Kind::FP_TO_FP_FROM_BV, d_type_bv, {3, 5});
+diff --git a/test/unit/rewrite/test_evaluator.cpp b/test/unit/rewrite/test_evaluator.cpp
+index b1ba71bc..a4c997a9 100644
+--- a/test/unit/rewrite/test_evaluator.cpp
++++ b/test/unit/rewrite/test_evaluator.cpp
+@@ -237,6 +237,11 @@ TEST_F(TestEvaluator, fp_convert)
+             fp35("01001000"));  // +3.0
+   // Same bit pattern interpreted unsigned (13) differs from signed (-3).
+   check(Kind::FP_TO_FP_FROM_UBV, {rne, bv(4, "1101")}, {3, 5});
++
++  // to_ieee_bv: +2.0, -0.0, and NaN (any NaN yields the canonical NaN).
++  ASSERT_EQ(check(Kind::FP_TO_IEEE_BV, {fp35("01000000")}), bv(8, "01000000"));
++  ASSERT_EQ(check(Kind::FP_TO_IEEE_BV, {fp35("10000000")}), bv(8, "10000000"));
++  ASSERT_EQ(check(Kind::FP_TO_IEEE_BV, {fp35("11110001")}), bv(8, "01111000"));
+ }
+ 
+ }  // namespace bzla::test
+diff --git a/test/unit/rewrite/test_rewriter_fp.cpp b/test/unit/rewrite/test_rewriter_fp.cpp
+index 48209858..ceb2f8ec 100644
+--- a/test/unit/rewrite/test_rewriter_fp.cpp
++++ b/test/unit/rewrite/test_rewriter_fp.cpp
+@@ -1074,6 +1074,58 @@ TEST_F(TestRewriterFp, fp_to_fp_from_bv_eval)
+   test_rule_does_not_apply<kind>(tofpfrombv2);
+ }
+ 
++TEST_F(TestRewriterFp, fp_to_fp_from_bv_nan)
++{
++  // Non-canonical NaN patterns are not folded, so that fp.to_ieee_bv can
++  // restore them.
++  Node nan = d_nm.mk_node(Kind::FP_TO_FP_FROM_BV,
++                          {d_nm.mk_value(BitVector(8, "01110001"))},
++                          {3, 5});
++  ASSERT_EQ(nan, d_rewriter.rewrite(nan));
++  Node cnan = d_nm.mk_node(Kind::FP_TO_FP_FROM_BV,
++                           {d_nm.mk_value(BitVector(8, "01111000"))},
++                           {3, 5});
++  ASSERT_TRUE(d_rewriter.rewrite(cnan).is_value());
++}
++
++/* fp.to_ieee_bv ------------------------------------------------------------ */
++
++TEST_F(TestRewriterFp, fp_to_ieee_bv_eval)
++{
++  constexpr RewriteRuleKind kind = RewriteRuleKind::FP_TO_IEEE_BV_EVAL;
++  //// applies
++  test_rewrite(
++      d_nm.mk_node(
++          Kind::FP_TO_IEEE_BV,
++          {d_nm.mk_value(FloatingPoint(3, 5, BitVector(8, "10101100")))}),
++      d_nm.mk_value(BitVector(8, "10101100")));
++  test_rewrite(d_nm.mk_node(Kind::FP_TO_IEEE_BV,
++                            {d_nm.mk_value(FloatingPoint::fpnan(3, 5))}),
++               d_nm.mk_value(BitVector(8, "01111000")));
++  //// does not apply
++  test_rule_does_not_apply<kind>(
++      d_nm.mk_node(Kind::FP_TO_IEEE_BV, {d_nm.mk_const(d_fp35_type)}));
++}
++
++TEST_F(TestRewriterFp, fp_to_ieee_bv_from_bv)
++{
++  constexpr RewriteRuleKind kind = RewriteRuleKind::FP_TO_IEEE_BV_FROM_BV;
++  Node b                         = d_nm.mk_const(d_nm.mk_bv_type(8));
++  //// applies
++  test_rule<kind>(
++      d_nm.mk_node(Kind::FP_TO_IEEE_BV,
++                   {d_nm.mk_node(Kind::FP_TO_FP_FROM_BV, {b}, {3, 5})}));
++  // NaN payload survives the round trip.
++  Node nan = d_nm.mk_value(BitVector(8, "01110001"));
++  ASSERT_EQ(d_rewriter.rewrite(d_nm.mk_node(
++                Kind::FP_TO_IEEE_BV,
++                {d_nm.mk_node(Kind::FP_TO_FP_FROM_BV, {nan}, {3, 5})})),
++            nan);
++  //// does not apply
++  test_rule_does_not_apply<kind>(
++      d_nm.mk_node(Kind::FP_TO_IEEE_BV, {d_nm.mk_const(d_fp35_type)}));
++}
++
+ /* to_fp: from_fp ----------------------------------------------------------- */
+ 
+ TEST_F(TestRewriterFp, fp_to_fp_from_fp_eval)

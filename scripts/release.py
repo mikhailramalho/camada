@@ -35,9 +35,32 @@ def copy_release_dependency(pattern, deps_install_dir, release_lib_dir):
     return copied
 
 
+def whole_archive_names(targets_text):
+    """The archives CMake linked whole-archive in the exported targets.
+
+    Z3 5.3 registers its tactics through static initializers, which a normal
+    static link drops. FindZ3 therefore wraps libz3.a in
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,...>, and the rewrite below replaces the link
+    interface wholesale, so it has to carry that wrapper over. Asking the
+    exported file keeps CMake the one place that decides which archives need it.
+    """
+    return {
+        os.path.basename(path)
+        for path in re.findall(r"WHOLE_ARCHIVE,([^>;]+)", targets_text)
+    }
+
+
 def rewrite_release_link_interface(targets_file, solver_archives):
-    packaged_solver_libs = [f"${{_IMPORT_PREFIX}}/lib/{name}"
-                            for name in solver_archives]
+    with open(targets_file, 'rt') as fin:
+        data = fin.read()
+    whole = whole_archive_names(data)
+
+    packaged_solver_libs = []
+    for name in solver_archives:
+        entry = f"${{_IMPORT_PREFIX}}/lib/{name}"
+        if name in whole:
+            entry = f"$<LINK_LIBRARY:WHOLE_ARCHIVE,{entry}>"
+        packaged_solver_libs.append(entry)
 
     if sys.platform == "win32":
         # MSVC auto-links the C runtime; the Z3 import lib is the only
@@ -53,9 +76,6 @@ def rewrite_release_link_interface(targets_file, solver_archives):
 
     replacement = 'INTERFACE_LINK_LIBRARIES "{}"'.format(
         ";".join(packaged_solver_libs + system_libs))
-
-    with open(targets_file, 'rt') as fin:
-        data = fin.read()
 
     data = re.sub(r'INTERFACE_LINK_LIBRARIES ".*"', replacement, data)
 
@@ -81,15 +101,17 @@ if __name__ == '__main__':
 
     # Bitwuzla is unsupported on Windows: its upstream prebuilt is MinGW-built
     # and the static archive is not link-compatible with MSVC. ESBMC's Windows
-    # CI is Z3-only for the same reason.
+    # CI is Z3-only for the same reason. CVC5 is built from source through a
+    # POSIX shell configure script and refuses to configure on Windows.
     bitwuzla_flag = "OFF" if is_windows else "ON"
+    cvc5_flag = "OFF" if is_windows else "ON"
     cmake_args = [
         "cmake", "..",
         "-DBUILD_SHARED_LIBS=OFF",
         "-DCAMADA_ENABLE_REGRESSION=OFF",
         "-DCAMADA_DOWNLOAD_DEPENDENCIES=PERMISSIVE",
         f"-DCAMADA_SOLVER_BITWUZLA_ENABLE={bitwuzla_flag}",
-        "-DCAMADA_SOLVER_CVC5_ENABLE=OFF",
+        f"-DCAMADA_SOLVER_CVC5_ENABLE={cvc5_flag}",
         "-DCAMADA_SOLVER_MATHSAT_ENABLE=OFF",
         "-DCAMADA_SOLVER_STP_ENABLE=OFF",
         "-DCAMADA_SOLVER_YICES_ENABLE=OFF",
@@ -107,16 +129,20 @@ if __name__ == '__main__':
 
     if is_windows:
         # Use the Visual Studio multi-config generator (default on Windows
-        # runners) and skip the GCC-only file-prefix-map flags.
-        pass
+        # runners) and skip the GCC-only file-prefix-map flags. Link the static
+        # CRT: ESBMC builds with /MT, and MSVC refuses to link a /MD camada.lib
+        # into it (LNK2038).
+        cmake_args.append("-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded")
     else:
         cmake_args.insert(2, "-GNinja")
+        # CMAKE_<LANG>_FLAGS, not CMAKE_<LANG>_FLAGS_RELEASE: setting the
+        # latter replaces CMake's default "-O3 -DNDEBUG" instead of adding to it.
         path_remap_flag = f"-ffile-prefix-map={curr_dir}=."
         debug_remap_flag = f"-fdebug-prefix-map={curr_dir}=."
         cmake_args.append(
-            f"-DCMAKE_C_FLAGS_RELEASE={path_remap_flag} {debug_remap_flag}")
+            f"-DCMAKE_C_FLAGS={path_remap_flag} {debug_remap_flag}")
         cmake_args.append(
-            f"-DCMAKE_CXX_FLAGS_RELEASE={path_remap_flag} {debug_remap_flag}")
+            f"-DCMAKE_CXX_FLAGS={path_remap_flag} {debug_remap_flag}")
 
     run_command(cmake_args)
 
@@ -141,6 +167,23 @@ if __name__ == '__main__':
         solver_archives.extend(
             copy_release_dependency("**/libbitwuzla*.a", deps_install_dir,
                                     release_lib_dir))
+        # CVC5 and its bundled polynomial libraries. CVC5 references CaDiCaL,
+        # so it follows below.
+        for archive in ("lib/libcvc5.a", "lib/libpicpoly.a",
+                        "lib/libpicpolyxx.a"):
+            solver_archives.extend(
+                copy_release_dependency(archive, deps_install_dir,
+                                        release_lib_dir))
+        # CVC5 is built against the shared CaDiCaL rather than bundling its
+        # own, so the package has to ship it. It lives outside deps/install on
+        # purpose (see CAMADA_CADICAL_PREFIX), and comes after CVC5 on the link
+        # line because CVC5 references it. Bitwuzla carries its own, renamed
+        # copy inside libbitwuzla.a.
+        solver_archives.extend(
+            copy_release_dependency(
+                "lib/libcadical.a",
+                str(release_build_dir / "deps" / "cadical"),
+                release_lib_dir))
     if is_windows:
         # Z3 on Windows ships `bin/libz3.lib` (import lib) and
         # `bin/libz3.dll` (runtime). Pull the import lib into release/lib
@@ -154,6 +197,7 @@ if __name__ == '__main__':
         copy_release_dependency("**/libz3.dll", deps_install_dir,
                                 release_bin_dir)
     else:
+        # Built from source as a static archive (see camada_setup_z3).
         solver_archives.extend(
             copy_release_dependency("**/libz3.a", deps_install_dir,
                                     release_lib_dir))

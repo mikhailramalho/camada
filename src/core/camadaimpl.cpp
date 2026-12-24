@@ -22,12 +22,15 @@
 #include "camadaimpl.h"
 #include "../camadaerrors.h"
 #include "../theories/camadatuple.h"
+#include "camadadecimal.h"
 
 #include <algorithm>
 #include <cstdio>
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <set>
+#include <unordered_set>
 
 namespace camada {
 
@@ -51,6 +54,34 @@ namespace camada {
     ResultAssert;                                                              \
     return theExp;                                                             \
   }
+// Shapes of the simple binary wrappers that recur across the bit-vector,
+// Boolean and arithmetic operators: the same operand check and the same
+// postcondition, differing only in the operation.
+#define CAMADA_BV_BINARY(Name)                                                 \
+  CAMADA_DEFINE_SIMPLE_BINARY_WRAPPER(                                         \
+      SMTExprRef, Name, requireBVSameSort(LHS, RHS), Name##Impl(LHS, RHS),     \
+      assert(theExp->Sort == LHS->Sort))
+#define CAMADA_BV_PREDICATE(Name)                                              \
+  CAMADA_DEFINE_SIMPLE_BINARY_WRAPPER(                                         \
+      SMTExprRef, Name, requireBVSameSort(LHS, RHS), Name##Impl(LHS, RHS),     \
+      assert(theExp->Sort->isBoolSort()))
+#define CAMADA_BV_OVERFLOW(Name, ImplName, IsSigned)                           \
+  CAMADA_DEFINE_SIMPLE_BINARY_WRAPPER(                                         \
+      SMTExprRef, Name, requireBVSameSort(LHS, RHS),                           \
+      ImplName(LHS, RHS, /*IsSigned=*/IsSigned),                               \
+      assert(theExp->Sort->isBoolSort()))
+#define CAMADA_BOOL_BINARY(Name)                                               \
+  CAMADA_DEFINE_SIMPLE_BINARY_WRAPPER(                                         \
+      SMTExprRef, Name, requireBoolSameSort(LHS, RHS), Name##Impl(LHS, RHS),   \
+      assert(theExp->isBoolSort()))
+#define CAMADA_ARITH_BINARY(Name)                                              \
+  CAMADA_DEFINE_SIMPLE_BINARY_WRAPPER(                                         \
+      SMTExprRef, Name, requireArithSameSort(LHS, RHS), Name##Impl(LHS, RHS),  \
+      assert(theExp->Sort == LHS->Sort))
+#define CAMADA_ARITH_PREDICATE(Name)                                           \
+  CAMADA_DEFINE_SIMPLE_BINARY_WRAPPER(                                         \
+      SMTExprRef, Name, requireArithSameSort(LHS, RHS), Name##Impl(LHS, RHS),  \
+      assert(theExp->isBoolSort()))
 #define CAMADA_DEFINE_SIMPLE_UNARY_WRAPPER(ReturnType, Name, SortAssert,       \
                                            ImplCall, ResultAssert)             \
   ReturnType SMTSolverImpl::Name(const SMTExprRef &Exp) {                      \
@@ -60,6 +91,11 @@ namespace camada {
     ResultAssert;                                                              \
     return theExp;                                                             \
   }
+// Calls the common layer's own *Impl when UseBV holds, the virtual one
+// otherwise. A macro, not a template: naming the member through a pointer
+// would dispatch virtually and defeat the point.
+#define CAMADA_FP_DISPATCH(UseBV, Impl, ...)                                   \
+  ((UseBV) ? SMTSolverImpl::Impl(__VA_ARGS__) : Impl(__VA_ARGS__))
 // Floating-point operations dispatch on the operand's encoding: a BV-encoded
 // sort must go to the common layer's bit-blast, because the backend override
 // only understands its own native FP sort. Writing that ternary by hand at
@@ -71,8 +107,41 @@ namespace camada {
     requireOwned(Exp);                                                         \
     SortAssert;                                                                \
     SMTExprRef theExp =                                                        \
-        usesBVFPEncoding(Exp) ? SMTSolverImpl::ImplName(Exp) : ImplName(Exp);  \
+        CAMADA_FP_DISPATCH(usesBVFPEncoding(Exp), ImplName, Exp);              \
     ResultAssert;                                                              \
+    return theExp;                                                             \
+  }
+// FP predicate over two operands of one FP sort: same encoding dispatch as
+// the unary FP wrapper.
+#define CAMADA_DEFINE_FP_BINARY_PREDICATE(Name, ImplName)                      \
+  SMTExprRef SMTSolverImpl::Name(const SMTExprRef &LHS,                        \
+                                 const SMTExprRef &RHS) {                      \
+    requireOwned(LHS);                                                         \
+    requireOwned(RHS);                                                         \
+    requireFPSameSort(LHS, RHS);                                               \
+    SMTExprRef theExp =                                                        \
+        CAMADA_FP_DISPATCH(usesBVFPEncoding(LHS), ImplName, LHS, RHS);         \
+    assert(theExp->isBoolSort());                                              \
+    return theExp;                                                             \
+  }
+// Bit-vector to FP conversion under a rounding mode: signed and unsigned
+// share every guard, including that the target and the mode agree on the
+// encoding.
+#define CAMADA_DEFINE_BV_TO_FP_WRAPPER(Name, ImplName)                         \
+  SMTExprRef SMTSolverImpl::Name(const SMTExprRef &From, const SMTSortRef &To, \
+                                 const SMTExprRef &R) {                        \
+    requireOwned(From);                                                        \
+    requireOwned(To);                                                          \
+    requireOwned(R);                                                           \
+    requireBVSort(From);                                                       \
+    requireFPSort(To);                                                         \
+    requireRMSort(R);                                                          \
+    fatalErrorIf(                                                              \
+        usesBVFPEncoding(To) != usesBVRMEncoding(R),                           \
+        "Floating-point target and rounding mode use different encodings");    \
+    SMTExprRef theExp =                                                        \
+        CAMADA_FP_DISPATCH(usesBVFPEncoding(To), ImplName, From, To, R);       \
+    assert(theExp->Sort == To);                                                \
     return theExp;                                                             \
   }
 // Default *Impl for an operation a backend need not provide natively: build it
@@ -83,7 +152,7 @@ namespace camada {
   SMTExprRef SMTSolverImpl::Name(const SMTExprRef &LHS,                        \
                                  const SMTExprRef &RHS) {                      \
     SMTExprRef theExp = Composition;                                           \
-    return rewrapExprImpl(*theExp, theExp->Sort, SMTExprKind::Kind);           \
+    return rewrapAs(theExp, SMTExprKind::Kind);                                \
   }
 // Default *Impl for a feature a backend does not implement: abort with the
 // theory's name. Variadic so one macro covers every parameter shape, and the
@@ -96,7 +165,7 @@ namespace camada {
 #define CAMADA_DEFINE_BV_EXTEND_WRAPPER(Name, ImplName, What)                  \
   SMTExprRef SMTSolverImpl::Name(const SMTExprRef &Exp, unsigned ExtraBits) {  \
     requireOwned(Exp);                                                         \
-    requireBVSort(Exp, "Expected bit-vector expression");                      \
+    requireBVSort(Exp);                                                        \
     fatalErrorIf(ExtraBits >                                                   \
                      std::numeric_limits<unsigned>::max() - Exp->getWidth(),   \
                  "Bit-vector " What " extension width overflow");              \
@@ -113,9 +182,8 @@ namespace camada {
     requireOwned(RHS);                                                         \
     requireOwned(R);                                                           \
     requireFPSameSortAndRM(LHS, RHS, R);                                       \
-    SMTExprRef theExp = usesBVFPEncoding(LHS)                                  \
-                            ? SMTSolverImpl::ImplName(LHS, RHS, R)             \
-                            : ImplName(LHS, RHS, R);                           \
+    SMTExprRef theExp =                                                        \
+        CAMADA_FP_DISPATCH(usesBVFPEncoding(LHS), ImplName, LHS, RHS, R);      \
     assert(theExp->Sort == LHS->Sort);                                         \
     return theExp;                                                             \
   }
@@ -124,20 +192,22 @@ namespace camada {
 #define CAMADA_DEFINE_FP_TO_BV_WRAPPER(Name, ImplName)                         \
   SMTExprRef SMTSolverImpl::Name(const SMTExprRef &From, unsigned ToWidth) {   \
     requireOwned(From);                                                        \
-    requireFPSort(From, "Expected floating-point expression");                 \
+    requireFPSort(From);                                                       \
     fatalErrorIf(ToWidth == 0, "Bit-vector target width must be non-zero");    \
-    SMTExprRef theExp = usesBVFPEncoding(From)                                 \
-                            ? SMTSolverImpl::ImplName(From, ToWidth)           \
-                            : ImplName(From, ToWidth);                         \
+    SMTExprRef theExp =                                                        \
+        CAMADA_FP_DISPATCH(usesBVFPEncoding(From), ImplName, From, ToWidth);   \
     assert(theExp->getWidth() == ToWidth);                                     \
     return theExp;                                                             \
   }
-// Model-value getter: check the sort, then delegate. The guard is the whole
-// wrapper, so it is the only thing worth not retyping.
+// Model-value getter: check ownership, the sort, and that a model exists,
+// then delegate. The guard is the whole wrapper, so it is the only thing
+// worth not retyping.
 #define CAMADA_DEFINE_MODEL_GETTER(ResultType, Name, SortAssert, ImplName)     \
   SMTResult<ResultType> SMTSolverImpl::Name(const SMTExprRef &Exp) {           \
     requireOwned(Exp);                                                         \
     SortAssert;                                                                \
+    if (!ModelAvailable)                                                       \
+      return noModelError(Exp);                                                \
     return ImplName(Exp);                                                      \
   }
 // Constant constructor: nothing to check on the way in -- there is no operand
@@ -160,10 +230,13 @@ namespace camada {
   }
 // Cached nullary sort: build once, keep it on the solver. The cache field and
 // the sort predicate are all that differ between them.
-#define CAMADA_DEFINE_CACHED_SORT(Name, CacheField, SortPredicate)             \
+#define CAMADA_DEFINE_CACHED_SORT(Name, CacheField, SortPredicate, Supported,  \
+                                  Feature)                                     \
   SMTSortRef SMTSolverImpl::Name() {                                           \
     if (CacheField)                                                            \
       return CacheField;                                                       \
+    if (!(Supported))                                                          \
+      fatalError(noIntRealArithmeticMessage(Feature).c_str());                 \
                                                                                \
     SMTSortRef theSort = Name##Impl();                                         \
     assert(theSort->SortPredicate());                                          \
@@ -180,9 +253,8 @@ namespace camada {
     fatalErrorIf(SigWidth == 0,                                                \
                  "Floating-point significand width must be non-zero");         \
     SMTSortRef Sort = mkFPSort(ExpWidth, SigWidth - 1, Encoding);              \
-    SMTExprRef theExp = usesBVFPEncoding(Sort)                                 \
-                            ? SMTSolverImpl::ImplName(Sgn, ExpWidth, SigWidth) \
-                            : ImplName(Sgn, ExpWidth, SigWidth);               \
+    SMTExprRef theExp = CAMADA_FP_DISPATCH(usesBVFPEncoding(Sort), ImplName,   \
+                                           Sgn, ExpWidth, SigWidth);           \
     assert(theExp->isFPSort());                                                \
     assert(theExp->getWidth() == (ExpWidth + SigWidth));                       \
     assert(theExp->getWidth() == theExp->Sort->getWidthFromSolver());          \
@@ -206,29 +278,20 @@ SMTHandleState *makeProcessLifetimeHandleState() {
 namespace {
 
 std::string power2Dec(unsigned int N) {
-  std::vector<unsigned char> Digits{1};
-  for (unsigned int I = 0; I < N; ++I) {
-    int Carry = 0;
-    for (auto &Digit : Digits) {
-      int Value = Digit * 2 + Carry;
-      Digit = static_cast<unsigned char>(Value % 10);
-      Carry = Value / 10;
-    }
-    while (Carry != 0) {
-      Digits.push_back(static_cast<unsigned char>(Carry % 10));
-      Carry /= 10;
-    }
-  }
-  std::string Result;
-  Result.reserve(Digits.size());
-  for (auto It = Digits.rbegin(); It != Digits.rend(); ++It)
-    Result.push_back(static_cast<char>('0' + *It));
+  std::string Result = "1";
+  for (unsigned int I = 0; I < N; ++I)
+    mulDecimal(Result, 2);
   return Result;
 }
 
 std::string addLeadingZeroes(const std::string &Str, const unsigned Width) {
   if (Str.length() == Width)
     return Str;
+  // A backend returning more bits than the sort declares would underflow the
+  // subtraction below and ask for a ~SIZE_MAX-long string; keep the low bits,
+  // which is what every caller means by a value of this width.
+  if (Str.length() > Width)
+    return Str.substr(Str.length() - Width);
   return std::string(Width - Str.length(), '0') + Str;
 }
 
@@ -256,105 +319,170 @@ static bool usesBVFPEncoding(const SMTExprRef &Exp) {
   return usesBVFPEncoding(Exp->Sort);
 }
 
-static bool usesBVRMEncoding(const SMTSortRef &Sort) {
-  return Sort->isBVRMSort();
+static bool usesBVRMEncoding(const SMTExprRef &Exp) {
+  return Exp->Sort->isBVRMSort();
 }
 
-static bool usesBVRMEncoding(const SMTExprRef &Exp) {
-  return usesBVRMEncoding(Exp->Sort);
+// The operation name comes from the caller via __builtin_FUNCTION(), so a
+// mismatch reports "mkEqual" rather than the name of the check helper. GCC
+// and Clang evaluate it at the call site even through the wrapper macros;
+// MSVC has no equivalent, so it degrades to an unnamed operation.
+#if defined(__GNUC__) || defined(__clang__)
+#define CAMADA_CALLER_FUNCTION __builtin_FUNCTION()
+#else
+#define CAMADA_CALLER_FUNCTION "camada"
+#endif
+
+// Sort errors abort, so the message text is the only channel a consumer has.
+// Naming just the expectation ("Expected expressions with same sort") leaves
+// a frontend mapping its own type system with no way to see which type went
+// wrong; both sorts and the operation that rejected them are what make the
+// abort actionable.
+[[noreturn]] static void reportSortMismatch(const SMTSortRef &LHS,
+                                            const SMTSortRef &RHS,
+                                            const char *What, const char *Op) {
+  fatalError((std::string(Op) + ": sorts " + LHS->describe() + " and " +
+              RHS->describe() + " are incompatible, expected two " +
+              (*What ? std::string(What) + " expressions" : "expressions") +
+              " with the same sort")
+                 .c_str());
+}
+
+[[noreturn]] static void reportWrongSort(const SMTSortRef &Got,
+                                         const char *What, const char *Op) {
+  fatalError((std::string(Op) + ": sort " + Got->describe() +
+              " is not usable here, expected " + What + " expression")
+                 .c_str());
 }
 
 static void requireSameSort(const SMTExprRef &LHS, const SMTExprRef &RHS,
-                            const char *Message) {
-  fatalErrorIf(LHS->Sort != RHS->Sort, Message);
+                            const char *What,
+                            const char *Op = CAMADA_CALLER_FUNCTION) {
+  if (LHS->Sort != RHS->Sort)
+    reportSortMismatch(LHS->Sort, RHS->Sort, What, Op);
 }
 
-static void requireBVSort(const SMTExprRef &Exp, const char *Message) {
-  fatalErrorIf(!Exp->isBVSort(), Message);
+static void requireBVSort(const SMTExprRef &Exp,
+                          const char *Op = CAMADA_CALLER_FUNCTION) {
+  if (!Exp->isBVSort())
+    reportWrongSort(Exp->Sort, "a bit-vector", Op);
 }
 
-static void requireBVSameSort(const SMTExprRef &LHS, const SMTExprRef &RHS) {
-  requireBVSort(LHS, "Expected bit-vector expression");
-  requireSameSort(LHS, RHS, "Expected bit-vector expressions with same sort");
+static void requireBVSameSort(const SMTExprRef &LHS, const SMTExprRef &RHS,
+                              const char *Op = CAMADA_CALLER_FUNCTION) {
+  requireBVSort(LHS, Op);
+  requireSameSort(LHS, RHS, "bit-vector", Op);
 }
 
-static void requireBoolSort(const SMTExprRef &Exp, const char *Message) {
-  fatalErrorIf(!Exp->isBoolSort(), Message);
+static void requireBoolSort(const SMTExprRef &Exp,
+                            const char *Op = CAMADA_CALLER_FUNCTION) {
+  if (!Exp->isBoolSort())
+    reportWrongSort(Exp->Sort, "a boolean", Op);
 }
 
-static void requireBoolSameSort(const SMTExprRef &LHS, const SMTExprRef &RHS) {
-  requireBoolSort(LHS, "Expected boolean expression");
-  requireSameSort(LHS, RHS, "Expected boolean expressions with same sort");
+static void requireBoolSameSort(const SMTExprRef &LHS, const SMTExprRef &RHS,
+                                const char *Op = CAMADA_CALLER_FUNCTION) {
+  requireBoolSort(LHS, Op);
+  requireSameSort(LHS, RHS, "boolean", Op);
 }
 
-static void requireArithSort(const SMTExprRef &Exp, const char *Message) {
-  fatalErrorIf(!Exp->isArithSort(), Message);
+static void requireArithSort(const SMTExprRef &Exp,
+                             const char *Op = CAMADA_CALLER_FUNCTION) {
+  if (!Exp->isArithSort())
+    reportWrongSort(Exp->Sort, "an arithmetic", Op);
 }
 
-static void requireArithSameSort(const SMTExprRef &LHS, const SMTExprRef &RHS) {
-  requireArithSort(LHS, "Expected arithmetic expression");
-  requireSameSort(LHS, RHS, "Expected arithmetic expressions with same sort");
+static void requireArithSameSort(const SMTExprRef &LHS, const SMTExprRef &RHS,
+                                 const char *Op = CAMADA_CALLER_FUNCTION) {
+  requireArithSort(LHS, Op);
+  requireSameSort(LHS, RHS, "arithmetic", Op);
 }
 
-static void requireIntSort(const SMTExprRef &Exp, const char *Message) {
-  fatalErrorIf(!Exp->isIntSort(), Message);
+static void requireIntSort(const SMTExprRef &Exp,
+                           const char *Op = CAMADA_CALLER_FUNCTION) {
+  if (!Exp->isIntSort())
+    reportWrongSort(Exp->Sort, "an integer", Op);
 }
 
-static void requireIntSameSort(const SMTExprRef &LHS, const SMTExprRef &RHS) {
-  requireIntSort(LHS, "Expected integer expression");
-  requireSameSort(LHS, RHS, "Expected integer expressions with same sort");
+static void requireIntSameSort(const SMTExprRef &LHS, const SMTExprRef &RHS,
+                               const char *Op = CAMADA_CALLER_FUNCTION) {
+  requireIntSort(LHS, Op);
+  requireSameSort(LHS, RHS, "integer", Op);
 }
 
-static void requireFPSort(const SMTExprRef &Exp, const char *Message) {
-  fatalErrorIf(!Exp->isFPSort(), Message);
+static void requireFPSort(const SMTExprRef &Exp,
+                          const char *Op = CAMADA_CALLER_FUNCTION) {
+  if (!Exp->isFPSort())
+    reportWrongSort(Exp->Sort, "a floating-point", Op);
 }
 
-static void requireFPSort(const SMTSortRef &Sort, const char *Message) {
-  fatalErrorIf(!Sort->isFPSort(), Message);
+static void requireFPSort(const SMTSortRef &Sort,
+                          const char *Op = CAMADA_CALLER_FUNCTION) {
+  if (!Sort->isFPSort())
+    reportWrongSort(Sort, "a floating-point", Op);
 }
 
-static void requireFPSameSort(const SMTExprRef &LHS, const SMTExprRef &RHS) {
-  requireFPSort(LHS, "Expected floating-point expression");
-  requireSameSort(LHS, RHS,
-                  "Expected floating-point expressions with same sort");
+static void requireFPSameSort(const SMTExprRef &LHS, const SMTExprRef &RHS,
+                              const char *Op = CAMADA_CALLER_FUNCTION) {
+  requireFPSort(LHS, Op);
+  requireSameSort(LHS, RHS, "floating-point", Op);
 }
 
-static void requireRMSort(const SMTExprRef &Exp, const char *Message) {
-  fatalErrorIf(!Exp->isRMSort(), Message);
+static void requireRMSort(const SMTExprRef &Exp,
+                          const char *Op = CAMADA_CALLER_FUNCTION) {
+  if (!Exp->isRMSort())
+    reportWrongSort(Exp->Sort, "a rounding-mode", Op);
 }
 
-static void requireMatchingFPAndRMEncoding(const SMTExprRef &FP,
-                                           const SMTExprRef &RM) {
-  requireRMSort(RM, "Expected rounding-mode expression");
-  fatalErrorIf(
-      usesBVFPEncoding(FP) != usesBVRMEncoding(RM),
-      "Floating-point expression and rounding mode use different encodings");
+static void
+requireMatchingFPAndRMEncoding(const SMTExprRef &FP, const SMTExprRef &RM,
+                               const char *Op = CAMADA_CALLER_FUNCTION) {
+  requireRMSort(RM, Op);
+  if (usesBVFPEncoding(FP) != usesBVRMEncoding(RM))
+    fatalError((std::string(Op) +
+                ": floating-point expression and rounding mode use different "
+                "encodings")
+                   .c_str());
 }
 
 static void requireFPSameSortAndRM(const SMTExprRef &LHS, const SMTExprRef &RHS,
-                                   const SMTExprRef &RM) {
-  requireFPSameSort(LHS, RHS);
-  requireMatchingFPAndRMEncoding(LHS, RM);
+                                   const SMTExprRef &RM,
+                                   const char *Op = CAMADA_CALLER_FUNCTION) {
+  requireFPSameSort(LHS, RHS, Op);
+  requireMatchingFPAndRMEncoding(LHS, RM, Op);
+}
+
+static void requireArraySort(const SMTExprRef &Exp,
+                             const char *Op = CAMADA_CALLER_FUNCTION) {
+  if (!Exp->isArraySort())
+    reportWrongSort(Exp->Sort, "an array", Op);
+}
+
+static void requireSortOf(const SMTSortRef &Expected, const SMTExprRef &Exp,
+                          const char *What,
+                          const char *Op = CAMADA_CALLER_FUNCTION) {
+  if (Exp->Sort != Expected)
+    fatalError((std::string(Op) + ": " + What + " has sort " +
+                Exp->Sort->describe() + ", expected " + Expected->describe())
+                   .c_str());
+}
+
+static void requireArrayIndex(const SMTExprRef &Array, const SMTExprRef &Index,
+                              const char *Op = CAMADA_CALLER_FUNCTION) {
+  requireArraySort(Array, Op);
+  requireSortOf(Array->Sort->getIndexSort(), Index, "array index", Op);
 }
 
 } // namespace
 
-SMTExprRef SMTSolverImpl::getBVZero1Expr() const {
-  return CachedSmallBVZeroExprs[1];
-}
-
-SMTExprRef SMTSolverImpl::getBVOne1Expr() const { return CachedBVOne1Expr; }
-
-SMTExprRef SMTSolverImpl::getBVZero2Expr() const {
-  return CachedSmallBVZeroExprs[2];
-}
-
-SMTExprRef SMTSolverImpl::getBVZero3Expr() const {
-  return CachedSmallBVZeroExprs[3];
-}
-
-SMTExprRef SMTSolverImpl::getBVZero4Expr() const {
-  return CachedSmallBVZeroExprs[4];
+SMTExprRef SMTSolverImpl::cachedSmallBVExpr(int64_t Value,
+                                            unsigned Width) const {
+  // Only -1, 0 and 1 are cached; any other value is simply not in the cache.
+  if (Value < -1 || Value > 1)
+    return SMTExprRef{};
+  if (Width > MaxCachedSmallBVWidth)
+    return SMTExprRef{};
+  return CachedSmallBVExprs[cachedSmallBVExprIndex(Value)][Width];
 }
 
 SMTExprRef SMTSolverImpl::getRMExpr(RM R) const {
@@ -393,34 +521,43 @@ void SMTSolverImpl::noteAckBVConstBits(const SMTExprRef &Exp,
     AckBVConstBits.emplace(&*Exp, Bits);
 }
 
-static std::string int64ToBits(int64_t Value, unsigned Width) {
-  std::string Bits(Width, '0');
-  for (unsigned I = 0; I < Width; ++I) {
-    // Arithmetic shift on the signed value sign-extends, matching the
-    // two's-complement semantics of mkBVFromDec for widths beyond 64.
-    const int64_t Bit = I < 64 ? (Value >> I) & 1 : (Value < 0 ? 1 : 0);
-    Bits[Width - 1 - I] = Bit ? '1' : '0';
-  }
-  return Bits;
+void SMTSolverImpl::noteAckBVConstBits(const SMTExprRef &Exp, int64_t Value) {
+  // The decimal form renders the bit string only when it will be kept:
+  // mkBVFromDec is a hot path and the string is a Width-char allocation.
+  if (arrayMode() == ArrayEncoding::Ackermann)
+    AckBVConstBits.emplace(&*Exp, toTwosComplementBin(Value, Exp->getWidth()));
 }
 
 void SMTSolverImpl::invalidateUnsatAssumptions() {
   LastAssumptions.clear();
   UnsatAssumptionsValid = false;
+  // A model and an unsat core are invalidated by exactly the same events
+  // (addConstraint, push, pop, reset, a later check), so they share this
+  // hook. finishCheck() re-arms the model afterwards, but only for a check
+  // that answers SAT -- see the reasoning there for why UNKNOWN does not
+  // qualify.
+  ModelAvailable = false;
+  // reasonUnknown() is documented to report NotApplicable at any time other
+  // than right after an UNKNOWN check, so the reason dies with the model
+  // rather than outliving the query it belonged to.
+  LastUnknown = {};
   // Fires on everything that invalidates the current model (constraint,
-  // check, push, pop, reset), which is exactly the lifetime of the
-  // default values handed out for unconstrained Ackermann-array queries.
-  AckModelDefaults.clear();
+  // check, push, pop, reset), which is exactly the lifetime of the index
+  // bits and of the default values handed out for unconstrained
+  // Ackermann-array queries.
+  dropPerModelCaches();
 }
 
 void SMTSolverImpl::clearExprCaches() {
   CachedBoolExprs.fill({});
-  CachedBVOne1Expr = {};
-  CachedSmallBVZeroExprs.fill({});
   CachedRMBVExprs.fill({});
   for (auto &Cache : CachedSmallBVExprs)
-    Cache.clear();
+    Cache.fill({});
   SymbolExprCache.clear();
+  // Every alias just forgotten is gone from the backend too (this runs on
+  // reset and destruction), so the numbering starts over: a solver that has
+  // been reset names its symbols the way a fresh one does.
+  SymbolAliasCounter = 0;
   FPSpecialExprCache.clear();
   FPConstExprCache.clear();
   LazyConstArrayRoots.clear();
@@ -432,6 +569,10 @@ void SMTSolverImpl::clearExprCaches() {
   LazyRootsByIndexSort.clear();
   ObservedIndexesBySort.clear();
   ObservedIndexSeen.clear();
+  OutsideIndexBySort.clear();
+  AckConstIndexSorts.clear();
+  UnwitnessedArrayEquals.clear();
+  SeenArrayEquals.clear();
   ArrayEqualLinks.clear();
   ArrayEqualLinksByIndexSort.clear();
   ArrayEqualCongruenceDone.clear();
@@ -440,7 +581,7 @@ void SMTSolverImpl::clearExprCaches() {
   AckBVConstBits.clear();
   IEEEBVShadow.clear();
   PendingShadowLinks.clear();
-  ShadowScopeLevels.assign(1, {});
+  ShadowLinkFacts.clear();
   IEEEBVFnCache.clear();
   IEEEBVAppCache.clear();
   invalidateUnsatAssumptions();
@@ -449,40 +590,31 @@ void SMTSolverImpl::clearExprCaches() {
 void SMTSolverImpl::initializeCommonSingletons() {
   CachedBoolExprs[0] = mkBool(false);
   CachedBoolExprs[1] = mkBool(true);
-  CachedBVOne1Expr = mkBVFromBin("1", 1);
-  CachedSmallBVZeroExprs[1] = mkBVFromBin("0", 1);
-  CachedSmallBVZeroExprs[2] = mkBVFromBin("00", 2);
-  CachedSmallBVZeroExprs[3] = mkBVFromBin("000", 3);
-  CachedSmallBVZeroExprs[4] = mkBVFromBin("0000", 4);
+  // Pre-populate the 1-bit and small zero literals every encoding leans on.
+  // The width-1 literal for 1 and -1 is the same bit pattern, so it is one
+  // handle under both keys.
+  const SMTExprRef One1 = mkBVFromBin("1", 1);
   auto &CachedBVNegOneExprs = CachedSmallBVExprs[cachedSmallBVExprIndex(-1)];
   auto &CachedBVZeroExprs = CachedSmallBVExprs[cachedSmallBVExprIndex(0)];
   auto &CachedBVOneExprs = CachedSmallBVExprs[cachedSmallBVExprIndex(1)];
-  CachedBVZeroExprs.resize(5);
-  CachedBVZeroExprs[1] = CachedSmallBVZeroExprs[1];
-  CachedBVZeroExprs[2] = CachedSmallBVZeroExprs[2];
-  CachedBVZeroExprs[3] = CachedSmallBVZeroExprs[3];
-  CachedBVZeroExprs[4] = CachedSmallBVZeroExprs[4];
-  CachedBVOneExprs.resize(2);
-  CachedBVOneExprs[1] = CachedBVOne1Expr;
-  CachedBVNegOneExprs.resize(2);
-  CachedBVNegOneExprs[1] = CachedBVOne1Expr;
-  CachedRMBVExprs[static_cast<std::size_t>(RM::ROUND_TO_EVEN)] =
-      SMTSolverImpl::mkRMImpl(RM::ROUND_TO_EVEN);
-  CachedRMBVExprs[static_cast<std::size_t>(RM::ROUND_TO_AWAY)] =
-      SMTSolverImpl::mkRMImpl(RM::ROUND_TO_AWAY);
-  CachedRMBVExprs[static_cast<std::size_t>(RM::ROUND_TO_PLUS_INF)] =
-      SMTSolverImpl::mkRMImpl(RM::ROUND_TO_PLUS_INF);
-  CachedRMBVExprs[static_cast<std::size_t>(RM::ROUND_TO_MINUS_INF)] =
-      SMTSolverImpl::mkRMImpl(RM::ROUND_TO_MINUS_INF);
-  CachedRMBVExprs[static_cast<std::size_t>(RM::ROUND_TO_ZERO)] =
-      SMTSolverImpl::mkRMImpl(RM::ROUND_TO_ZERO);
+  for (unsigned Width = 1; Width <= 4; ++Width)
+    CachedBVZeroExprs[Width] = mkBVFromBin(std::string(Width, '0'), Width);
+  CachedBVOneExprs[1] = One1;
+  CachedBVNegOneExprs[1] = One1;
+  for (RM R : {RM::ROUND_TO_EVEN, RM::ROUND_TO_AWAY, RM::ROUND_TO_PLUS_INF,
+               RM::ROUND_TO_MINUS_INF, RM::ROUND_TO_ZERO})
+    CachedRMBVExprs[static_cast<std::size_t>(R)] = SMTSolverImpl::mkRMImpl(R);
 }
 
-CAMADA_DEFINE_CACHED_SORT(mkBoolSort, CachedBoolSort, isBoolSort)
+CAMADA_DEFINE_CACHED_SORT(mkBoolSort, CachedBoolSort, isBoolSort, true, "")
 
-CAMADA_DEFINE_CACHED_SORT(mkIntSort, CachedIntSort, isIntSort)
+// supports(IntRealArithmetic) and these sorts answer from the same hook, so
+// they cannot disagree.
+CAMADA_DEFINE_CACHED_SORT(mkIntSort, CachedIntSort, isIntSort,
+                          intRealArithmeticSupport(), "Integer arithmetic")
 
-CAMADA_DEFINE_CACHED_SORT(mkRealSort, CachedRealSort, isRealSort)
+CAMADA_DEFINE_CACHED_SORT(mkRealSort, CachedRealSort, isRealSort,
+                          intRealArithmeticSupport(), "Real arithmetic")
 
 SMTSortRef SMTSolverImpl::mkBVSort(const unsigned BitWidth) {
   fatalErrorIf(BitWidth == 0, "Bit-vector sort width must be non-zero");
@@ -498,7 +630,16 @@ SMTSortRef SMTSolverImpl::mkBVSort(const unsigned BitWidth) {
   return theSort;
 }
 
+// A backend without native floating-point has only the BV encoding, so asking
+// it for Native is a spelling of BV. Left alone, the two would be cached as
+// separate sorts and every map keyed on a sort pointer would split.
+FPEncoding SMTSolverImpl::effectiveFPEncoding(FPEncoding Encoding) const {
+  return supports(SolverFeature::NativeFloatingPoint) ? Encoding
+                                                      : FPEncoding::BV;
+}
+
 SMTSortRef SMTSolverImpl::mkRMSort(FPEncoding Encoding) {
+  Encoding = effectiveFPEncoding(Encoding);
   SMTSortRef &CachedSort = CachedRMSorts[fpEncodingIndex(Encoding)];
   if (CachedSort)
     return CachedSort;
@@ -514,6 +655,7 @@ SMTSortRef SMTSolverImpl::mkRMSort(FPEncoding Encoding) {
 SMTSortRef SMTSolverImpl::mkFPSort(const unsigned ExpWidth,
                                    const unsigned SigWidth,
                                    FPEncoding Encoding) {
+  Encoding = effectiveFPEncoding(Encoding);
   fatalErrorIf(ExpWidth == 0, "Floating-point exponent width must be non-zero");
   fatalErrorIf(SigWidth == 0,
                "Floating-point significand width must be non-zero");
@@ -538,9 +680,8 @@ SMTSortRef SMTSolverImpl::mkFPSort(const unsigned ExpWidth,
   if (It != Cache.end())
     return It->second;
 
-  SMTSortRef theSort = Encoding == FPEncoding::BV
-                           ? SMTSolverImpl::mkFPSortImpl(ExpWidth, SigWidth)
-                           : mkFPSortImpl(ExpWidth, SigWidth);
+  SMTSortRef theSort = CAMADA_FP_DISPATCH(Encoding == FPEncoding::BV,
+                                          mkFPSortImpl, ExpWidth, SigWidth);
   assert(theSort->isFPSort());
   assert(theSort->getWidth() == (1 + ExpWidth + SigWidth));
   assert(theSort->getWidth() == theSort->getWidthFromSolver());
@@ -556,6 +697,10 @@ SMTSortRef SMTSolverImpl::mkFP64Sort(FPEncoding Encoding) {
   return mkFPSort(11, 52, Encoding);
 }
 
+bool SMTSolverImpl::lowersTuples(const SMTSortRef &Sort) const {
+  return !nativeTupleSupport() && sortContainsTuple(Sort);
+}
+
 SMTSortRef SMTSolverImpl::mkArraySort(const SMTSortRef &IndexSort,
                                       const SMTSortRef &ElemSort) {
   requireOwned(IndexSort);
@@ -565,7 +710,7 @@ SMTSortRef SMTSolverImpl::mkArraySort(const SMTSortRef &IndexSort,
   // no backend sort handle) through mkArraySortImpl, where the backend
   // would static_cast it as one of its own sorts. Reject up front. The
   // per-field array decomposition is tracked in issue #17.
-  fatalErrorIf(sortContainsTuple(IndexSort) && !nativeTupleSupport(),
+  fatalErrorIf(lowersTuples(IndexSort),
                "Arrays whose index sort involves a tuple are not supported "
                "on this backend; see issue #17");
   ArraySortCacheKey Key{IndexSort.get(), ElemSort.get()};
@@ -576,7 +721,7 @@ SMTSortRef SMTSolverImpl::mkArraySort(const SMTSortRef &IndexSort,
   // Element sorts involving tuples have no backend representation on
   // backends without native datatype support: the array decomposes into
   // a bundle of per-leaf-field backend arrays (see camadatuple.cpp).
-  if (!nativeTupleSupport() && sortContainsTuple(ElemSort)) {
+  if (lowersTuples(ElemSort)) {
     SMTSortRef theSort = mkCamadaTupleArraySort(*this, IndexSort, ElemSort);
     assert(theSort->isArraySort());
     ArraySortCache.emplace(Key, theSort);
@@ -613,16 +758,14 @@ SMTSolverImpl::mkFunctionSort(const std::vector<SMTSortRef> &DomainSorts,
   // Tuple-typed function components on backends without native datatype
   // support would static_cast a CamadaTupleSort as a backend sort.
   // Reject up front; structural lowering is part of the issue #17 work.
-  if (!nativeTupleSupport()) {
-    fatalErrorIf(sortContainsTuple(CodomainSort),
-                 "Functions returning tuples (or tuple-involving arrays) "
-                 "are not yet supported on this backend; see issue #17");
-    for (const auto &D : DomainSorts)
-      fatalErrorIf(sortContainsTuple(D),
-                   "Functions taking tuple (or tuple-involving array) "
-                   "arguments are not yet supported on this backend; see "
-                   "issue #17");
-  }
+  fatalErrorIf(lowersTuples(CodomainSort),
+               "Functions returning tuples (or tuple-involving arrays) "
+               "are not yet supported on this backend; see issue #17");
+  for (const auto &D : DomainSorts)
+    fatalErrorIf(lowersTuples(D),
+                 "Functions taking tuple (or tuple-involving array) "
+                 "arguments are not yet supported on this backend; see "
+                 "issue #17");
   // Ackermann-mode arrays have no backend term to pass to or return from
   // an uninterpreted function.
   if (arrayMode() == ArrayEncoding::Ackermann) {
@@ -634,6 +777,14 @@ SMTSolverImpl::mkFunctionSort(const std::vector<SMTSortRef> &DomainSorts,
                    "Functions taking array arguments are not supported "
                    "with the Ackermann array encoding");
   }
+  auto Construct = [&]() {
+    SMTSortRef theSort = mkFunctionSortImpl(DomainSorts, CodomainSort);
+    assert(theSort->isFunctionSort());
+    assert(theSort->getDomainSorts() == DomainSorts);
+    assert(theSort->getCodomainSort() == CodomainSort);
+    return theSort;
+  };
+
   if (DomainSorts.size() <= 4) {
     SmallFunctionSortCacheKey SmallKey{};
     SmallKey.CodomainSort = CodomainSort.get();
@@ -645,10 +796,7 @@ SMTSolverImpl::mkFunctionSort(const std::vector<SMTSortRef> &DomainSorts,
     if (It != SmallFunctionSortCache.end())
       return It->second;
 
-    SMTSortRef theSort = mkFunctionSortImpl(DomainSorts, CodomainSort);
-    assert(theSort->isFunctionSort());
-    assert(theSort->getDomainSorts() == DomainSorts);
-    assert(theSort->getCodomainSort() == CodomainSort);
+    SMTSortRef theSort = Construct();
     SmallFunctionSortCache.emplace(SmallKey, theSort);
     return theSort;
   }
@@ -662,10 +810,7 @@ SMTSolverImpl::mkFunctionSort(const std::vector<SMTSortRef> &DomainSorts,
   if (It != FunctionSortCache.end())
     return It->second;
 
-  SMTSortRef theSort = mkFunctionSortImpl(DomainSorts, CodomainSort);
-  assert(theSort->isFunctionSort());
-  assert(theSort->getDomainSorts() == DomainSorts);
-  assert(theSort->getCodomainSort() == CodomainSort);
+  SMTSortRef theSort = Construct();
   FunctionSortCache.emplace(std::move(Key), theSort);
   return theSort;
 }
@@ -678,8 +823,12 @@ SMTSolverImpl::mkTupleSort(const std::vector<SMTSortRef> &ElementSorts) {
   // datatype support; the caches still serve identity for these (the
   // CamadaTupleSort sits in the same SortArena as backend sorts).
   auto Construct = [this, &ElementSorts]() {
-    return nativeTupleSupport() ? mkTupleSortImpl(ElementSorts)
-                                : mkCamadaTupleSort(*this, ElementSorts);
+    SMTSortRef theSort = nativeTupleSupport()
+                             ? mkTupleSortImpl(ElementSorts)
+                             : mkCamadaTupleSort(*this, ElementSorts);
+    assert(theSort->isTupleSort());
+    assert(theSort->getTupleElementSorts() == ElementSorts);
+    return theSort;
   };
 
   if (ElementSorts.size() <= 4) {
@@ -693,8 +842,6 @@ SMTSolverImpl::mkTupleSort(const std::vector<SMTSortRef> &ElementSorts) {
       return It->second;
 
     SMTSortRef theSort = Construct();
-    assert(theSort->isTupleSort());
-    assert(theSort->getTupleElementSorts() == ElementSorts);
     SmallTupleSortCache.emplace(SmallKey, theSort);
     return theSort;
   }
@@ -708,8 +855,6 @@ SMTSolverImpl::mkTupleSort(const std::vector<SMTSortRef> &ElementSorts) {
     return It->second;
 
   SMTSortRef theSort = Construct();
-  assert(theSort->isTupleSort());
-  assert(theSort->getTupleElementSorts() == ElementSorts);
   TupleSortCache.emplace(std::move(Key), theSort);
   return theSort;
 }
@@ -721,168 +866,92 @@ SMTSortRef SMTSolverImpl::mkFunctionSortImpl(const std::vector<SMTSortRef> &,
 
 void SMTSolverImpl::addConstraint(const SMTExprRef &Exp) {
   requireOwned(Exp);
-  requireBoolSort(Exp, "Expected boolean constraint");
+  requireBoolSort(Exp);
   invalidateUnsatAssumptions();
   commitShadowLink(Exp);
   return addConstraintImpl(Exp);
+}
+
+void SMTSolverImpl::addInternalConstraint(const SMTExprRef &Exp) {
+  PreserveModelState ModelGuard(*this);
+  addConstraint(Exp);
 }
 
 void SMTSolverImpl::commitShadowLink(const SMTExprRef &Constraint) {
   auto It = PendingShadowLinks.find(&*Constraint);
   if (It == PendingShadowLinks.end())
     return;
-  // Keep the first (outermost) entry on collision so a pop cannot erase a
-  // fact established in an outer scope; only journal what was inserted.
-  if (IEEEBVShadow.emplace(It->second.Target, It->second.Bits).second)
-    ShadowScopeLevels.back().push_back(It->second.Target);
+  const PendingShadowLink Link = It->second;
+  // Only assert-derived shadows that can never be retracted are safe to
+  // record. mkIEEEFPToBV is a *term-level* rewrite: once it has handed a
+  // caller the shadowed bits, that term IS those bits forever, so a later
+  // pop cannot undo it -- erasing the map entry only stops future calls.
+  // Committing inside a scope therefore leaks the tie past its pop and
+  // reports UNSAT on satisfiable formulas. At scope 0 no pop can retract
+  // the tie, so the rewrite stays sound; deeper scopes fall back to the
+  // underspecified backend operation, which is always correct.
+  if (LazyConstraintLevels.size() != 1)
+    return;
+  // Consume the entry only now that it commits. Erasing before this gate
+  // would drop a link asserted inside a scope, so a later assert of the
+  // same hash-consed equality at scope 0 could never establish the shadow
+  // and mkIEEEFPToBV would silently fall back to the underspecified
+  // backend operation. The entry cannot outlive its key: the map is
+  // cleared in clearExprCaches(), which runs before ExprArena.clear().
+  PendingShadowLinks.erase(It);
+  // Keep the first entry on collision.
+  if (IEEEBVShadow.emplace(Link.Target, Link.Bits).second)
+    ShadowLinkFacts.push_back(Constraint);
 }
 
-CAMADA_DEFINE_SIMPLE_BINARY_WRAPPER(SMTExprRef, mkBVAdd,
-                                    requireBVSameSort(LHS, RHS),
-                                    mkBVAddImpl(LHS, RHS),
-                                    assert(theExp->Sort == LHS->Sort))
-CAMADA_DEFINE_SIMPLE_BINARY_WRAPPER(SMTExprRef, mkBVSub,
-                                    requireBVSameSort(LHS, RHS),
-                                    mkBVSubImpl(LHS, RHS),
-                                    assert(theExp->Sort == LHS->Sort))
-CAMADA_DEFINE_SIMPLE_BINARY_WRAPPER(SMTExprRef, mkBVMul,
-                                    requireBVSameSort(LHS, RHS),
-                                    mkBVMulImpl(LHS, RHS),
-                                    assert(theExp->Sort == LHS->Sort))
-CAMADA_DEFINE_SIMPLE_BINARY_WRAPPER(SMTExprRef, mkBVSRem,
-                                    requireBVSameSort(LHS, RHS),
-                                    mkBVSRemImpl(LHS, RHS),
-                                    assert(theExp->Sort == LHS->Sort))
-CAMADA_DEFINE_SIMPLE_BINARY_WRAPPER(SMTExprRef, mkBVURem,
-                                    requireBVSameSort(LHS, RHS),
-                                    mkBVURemImpl(LHS, RHS),
-                                    assert(theExp->Sort == LHS->Sort))
-CAMADA_DEFINE_SIMPLE_BINARY_WRAPPER(SMTExprRef, mkBVSDiv,
-                                    requireBVSameSort(LHS, RHS),
-                                    mkBVSDivImpl(LHS, RHS),
-                                    assert(theExp->Sort == LHS->Sort))
-CAMADA_DEFINE_SIMPLE_BINARY_WRAPPER(SMTExprRef, mkBVUDiv,
-                                    requireBVSameSort(LHS, RHS),
-                                    mkBVUDivImpl(LHS, RHS),
-                                    assert(theExp->Sort == LHS->Sort))
-CAMADA_DEFINE_SIMPLE_BINARY_WRAPPER(SMTExprRef, mkBVShl,
-                                    requireBVSameSort(LHS, RHS),
-                                    mkBVShlImpl(LHS, RHS),
-                                    assert(theExp->Sort == LHS->Sort))
-CAMADA_DEFINE_SIMPLE_BINARY_WRAPPER(SMTExprRef, mkBVAshr,
-                                    requireBVSameSort(LHS, RHS),
-                                    mkBVAshrImpl(LHS, RHS),
-                                    assert(theExp->Sort == LHS->Sort))
-CAMADA_DEFINE_SIMPLE_BINARY_WRAPPER(SMTExprRef, mkBVLshr,
-                                    requireBVSameSort(LHS, RHS),
-                                    mkBVLshrImpl(LHS, RHS),
-                                    assert(theExp->Sort == LHS->Sort))
-CAMADA_DEFINE_SIMPLE_BINARY_WRAPPER(SMTExprRef, mkBVXor,
-                                    requireBVSameSort(LHS, RHS),
-                                    mkBVXorImpl(LHS, RHS),
-                                    assert(theExp->Sort == LHS->Sort))
-CAMADA_DEFINE_SIMPLE_BINARY_WRAPPER(SMTExprRef, mkBVOr,
-                                    requireBVSameSort(LHS, RHS),
-                                    mkBVOrImpl(LHS, RHS),
-                                    assert(theExp->Sort == LHS->Sort))
-CAMADA_DEFINE_SIMPLE_BINARY_WRAPPER(SMTExprRef, mkBVAnd,
-                                    requireBVSameSort(LHS, RHS),
-                                    mkBVAndImpl(LHS, RHS),
-                                    assert(theExp->Sort == LHS->Sort))
-CAMADA_DEFINE_SIMPLE_BINARY_WRAPPER(SMTExprRef, mkBVXnor,
-                                    requireBVSameSort(LHS, RHS),
-                                    mkBVXnorImpl(LHS, RHS),
-                                    assert(theExp->Sort == LHS->Sort))
-CAMADA_DEFINE_SIMPLE_BINARY_WRAPPER(SMTExprRef, mkBVNor,
-                                    requireBVSameSort(LHS, RHS),
-                                    mkBVNorImpl(LHS, RHS),
-                                    assert(theExp->Sort == LHS->Sort))
-CAMADA_DEFINE_SIMPLE_BINARY_WRAPPER(SMTExprRef, mkBVNand,
-                                    requireBVSameSort(LHS, RHS),
-                                    mkBVNandImpl(LHS, RHS),
-                                    assert(theExp->Sort == LHS->Sort))
-CAMADA_DEFINE_SIMPLE_BINARY_WRAPPER(SMTExprRef, mkBVUlt,
-                                    requireBVSameSort(LHS, RHS),
-                                    mkBVUltImpl(LHS, RHS),
-                                    assert(theExp->Sort->isBoolSort()))
-CAMADA_DEFINE_SIMPLE_BINARY_WRAPPER(SMTExprRef, mkBVSlt,
-                                    requireBVSameSort(LHS, RHS),
-                                    mkBVSltImpl(LHS, RHS),
-                                    assert(theExp->Sort->isBoolSort()))
-CAMADA_DEFINE_SIMPLE_BINARY_WRAPPER(SMTExprRef, mkBVUgt,
-                                    requireBVSameSort(LHS, RHS),
-                                    mkBVUgtImpl(LHS, RHS),
-                                    assert(theExp->Sort->isBoolSort()))
-CAMADA_DEFINE_SIMPLE_BINARY_WRAPPER(SMTExprRef, mkBVSgt,
-                                    requireBVSameSort(LHS, RHS),
-                                    mkBVSgtImpl(LHS, RHS),
-                                    assert(theExp->Sort->isBoolSort()))
-CAMADA_DEFINE_SIMPLE_BINARY_WRAPPER(SMTExprRef, mkBVUle,
-                                    requireBVSameSort(LHS, RHS),
-                                    mkBVUleImpl(LHS, RHS),
-                                    assert(theExp->Sort->isBoolSort()))
-CAMADA_DEFINE_SIMPLE_BINARY_WRAPPER(SMTExprRef, mkBVSle,
-                                    requireBVSameSort(LHS, RHS),
-                                    mkBVSleImpl(LHS, RHS),
-                                    assert(theExp->Sort->isBoolSort()))
-CAMADA_DEFINE_SIMPLE_BINARY_WRAPPER(SMTExprRef, mkBVUge,
-                                    requireBVSameSort(LHS, RHS),
-                                    mkBVUgeImpl(LHS, RHS),
-                                    assert(theExp->Sort->isBoolSort()))
-CAMADA_DEFINE_SIMPLE_BINARY_WRAPPER(SMTExprRef, mkBVSge,
-                                    requireBVSameSort(LHS, RHS),
-                                    mkBVSgeImpl(LHS, RHS),
-                                    assert(theExp->Sort->isBoolSort()))
+CAMADA_BV_BINARY(mkBVAdd)
+CAMADA_BV_BINARY(mkBVSub)
+CAMADA_BV_BINARY(mkBVMul)
+CAMADA_BV_BINARY(mkBVSRem)
+CAMADA_BV_BINARY(mkBVURem)
+CAMADA_BV_BINARY(mkBVSDiv)
+CAMADA_BV_BINARY(mkBVUDiv)
+CAMADA_BV_BINARY(mkBVShl)
+CAMADA_BV_BINARY(mkBVAshr)
+CAMADA_BV_BINARY(mkBVLshr)
+CAMADA_BV_BINARY(mkBVXor)
+CAMADA_BV_BINARY(mkBVOr)
+CAMADA_BV_BINARY(mkBVAnd)
+CAMADA_BV_BINARY(mkBVXnor)
+CAMADA_BV_BINARY(mkBVNor)
+CAMADA_BV_BINARY(mkBVNand)
+CAMADA_BV_PREDICATE(mkBVUlt)
+CAMADA_BV_PREDICATE(mkBVSlt)
+CAMADA_BV_PREDICATE(mkBVUgt)
+CAMADA_BV_PREDICATE(mkBVSgt)
+CAMADA_BV_PREDICATE(mkBVUle)
+CAMADA_BV_PREDICATE(mkBVSle)
+CAMADA_BV_PREDICATE(mkBVUge)
+CAMADA_BV_PREDICATE(mkBVSge)
 
 // The public surface follows the mkBVS*/mkBVU* naming convention of the
 // other signed/unsigned BV pairs; the protected *Impl hooks keep a single
 // IsSigned-parameterized entry point per operation, since every backend
 // implements both signednesses in one place.
-CAMADA_DEFINE_SIMPLE_BINARY_WRAPPER(SMTExprRef, mkBVSAddOverflow,
-                                    requireBVSameSort(LHS, RHS),
-                                    mkBVAddOverflowImpl(LHS, RHS,
-                                                        /*IsSigned=*/true),
-                                    assert(theExp->Sort->isBoolSort()))
-CAMADA_DEFINE_SIMPLE_BINARY_WRAPPER(SMTExprRef, mkBVUAddOverflow,
-                                    requireBVSameSort(LHS, RHS),
-                                    mkBVAddOverflowImpl(LHS, RHS,
-                                                        /*IsSigned=*/false),
-                                    assert(theExp->Sort->isBoolSort()))
-CAMADA_DEFINE_SIMPLE_BINARY_WRAPPER(SMTExprRef, mkBVSSubOverflow,
-                                    requireBVSameSort(LHS, RHS),
-                                    mkBVSubOverflowImpl(LHS, RHS,
-                                                        /*IsSigned=*/true),
-                                    assert(theExp->Sort->isBoolSort()))
-CAMADA_DEFINE_SIMPLE_BINARY_WRAPPER(SMTExprRef, mkBVUSubOverflow,
-                                    requireBVSameSort(LHS, RHS),
-                                    mkBVSubOverflowImpl(LHS, RHS,
-                                                        /*IsSigned=*/false),
-                                    assert(theExp->Sort->isBoolSort()))
-CAMADA_DEFINE_SIMPLE_BINARY_WRAPPER(SMTExprRef, mkBVSMulOverflow,
-                                    requireBVSameSort(LHS, RHS),
-                                    mkBVMulOverflowImpl(LHS, RHS,
-                                                        /*IsSigned=*/true),
-                                    assert(theExp->Sort->isBoolSort()))
-CAMADA_DEFINE_SIMPLE_BINARY_WRAPPER(SMTExprRef, mkBVUMulOverflow,
-                                    requireBVSameSort(LHS, RHS),
-                                    mkBVMulOverflowImpl(LHS, RHS,
-                                                        /*IsSigned=*/false),
-                                    assert(theExp->Sort->isBoolSort()))
-CAMADA_DEFINE_SIMPLE_BINARY_WRAPPER(SMTExprRef, mkBVSDivOverflow,
-                                    requireBVSameSort(LHS, RHS),
-                                    mkBVSDivOverflowImpl(LHS, RHS),
-                                    assert(theExp->Sort->isBoolSort()))
+CAMADA_BV_OVERFLOW(mkBVSAddOverflow, mkBVAddOverflowImpl, true)
+CAMADA_BV_OVERFLOW(mkBVUAddOverflow, mkBVAddOverflowImpl, false)
+CAMADA_BV_OVERFLOW(mkBVSSubOverflow, mkBVSubOverflowImpl, true)
+CAMADA_BV_OVERFLOW(mkBVUSubOverflow, mkBVSubOverflowImpl, false)
+CAMADA_BV_OVERFLOW(mkBVSMulOverflow, mkBVMulOverflowImpl, true)
+CAMADA_BV_OVERFLOW(mkBVUMulOverflow, mkBVMulOverflowImpl, false)
+CAMADA_BV_PREDICATE(mkBVSDivOverflow)
 
-CAMADA_DEFINE_SIMPLE_UNARY_WRAPPER(
-    SMTExprRef, mkBVNegOverflow,
-    requireBVSort(Exp, "Expected bit-vector expression"),
-    mkBVNegOverflowImpl(Exp), assert(theExp->Sort->isBoolSort()))
+CAMADA_DEFINE_SIMPLE_UNARY_WRAPPER(SMTExprRef, mkBVNegOverflow,
+                                   requireBVSort(Exp), mkBVNegOverflowImpl(Exp),
+                                   assert(theExp->Sort->isBoolSort()))
+CAMADA_BV_OVERFLOW(mkBVSShlOverflow, mkBVShlOverflowImpl, true)
+CAMADA_BV_OVERFLOW(mkBVUShlOverflow, mkBVShlOverflowImpl, false)
 
 SMTExprRef SMTSolverImpl::mkEqual(const SMTExprRef &LHS,
                                   const SMTExprRef &RHS) {
   requireOwned(LHS);
   requireOwned(RHS);
-  requireSameSort(LHS, RHS, "Expected expressions with same sort");
+  requireSameSort(LHS, RHS, "");
   // Tuple-sorted operands on backends without native datatype support
   // route through the Camada lowering, which fans out to per-field
   // equalities.
@@ -892,15 +961,13 @@ SMTExprRef SMTSolverImpl::mkEqual(const SMTExprRef &LHS,
     // Decomposed tuple arrays compare as the conjunction of their leaf
     // equalities; each leaf re-enters this wrapper and engages the
     // normal array-equality machinery (lazy witness, STP encoding).
-    if (!nativeTupleSupport() && sortContainsTuple(LHS->Sort->getElementSort()))
+    if (lowersTuples(LHS->Sort))
       return mkCamadaTupleArrayEqual(*this, LHS, RHS);
     // Ackermann-mode arrays have no backend term to hand to mkEqualImpl;
     // equality is always the witness + observed-index congruence
     // encoding, whose selects re-enter the Ackermann lowering.
     if (arrayMode() == ArrayEncoding::Ackermann)
       return mkEncodedArrayEqual(LHS, RHS);
-    const bool LazyInvolved = !LazyConstArrayRoots.empty() &&
-                              (reachesLazyArray(LHS) || reachesLazyArray(RHS));
     // Backends without native array extensionality (STP) cannot decide
     // array equality at all — their only array predicate is select — so
     // every array equality is lowered to the witness + observed-index
@@ -908,29 +975,23 @@ SMTExprRef SMTSolverImpl::mkEqual(const SMTExprRef &LHS,
     // defaults, so this subsumes the lazy lemma below.
     if (!nativeArrayExtensionality())
       return mkEncodedArrayEqual(LHS, RHS);
-    if (LazyInvolved) {
-      // Extensionality witness for lazy constant arrays. The backend
-      // decides array equality natively, but a lazy root's default axiom
-      // is only instantiated at observed indexes, so a model could fake a
-      // difference (or agreement) at an unobserved index. The standard
-      // reduction plugs this: a fresh witness index per equality, the
-      // universally valid lemma
-      //   LHS = RHS  \/  select(LHS, K) != select(RHS, K)
-      // and default instantiation at K (done by mkArraySelect below). Any
-      // model claiming LHS != RHS must now exhibit the difference at K,
-      // where defaults are enforced.
-      SMTExprRef Witness = mkSymbolUnchecked(
-          "__CAMADA_lazyarr_ext" + std::to_string(LazyConstArrayCounter++),
-          LHS->Sort->getIndexSort());
-      SMTExprRef SelL = mkArraySelect(LHS, Witness);
-      SMTExprRef SelR = mkArraySelect(RHS, Witness);
-      SMTExprRef theEq = mkEqualImpl(LHS, RHS);
-      assert(theEq->isBoolSort());
-      SMTExprRef Lemma = mkOr(theEq, mkNot(mkEqual(SelL, SelR)));
-      addConstraint(Lemma);
-      LazyConstraintLevels.back().push_back(std::move(Lemma));
-      return theEq;
+    // Extensionality witness for lazy constant arrays. The backend
+    // decides array equality natively, but a lazy root's default axiom is
+    // only instantiated at observed indexes, so a model could fake a
+    // difference at an unobserved index. witnessArrayEqual plugs this.
+    NativeArrayEqual E{LHS, RHS, mkEqualImpl(LHS, RHS)};
+    assert(E.Eq->isBoolSort());
+    const SMTSort *IndexSortKey = &*LHS->Sort->getIndexSort();
+    // ponytail: every distinct array equality is remembered, even on a
+    // backend that never lowers a constant array lazily; skip recording
+    // there if the memory ever shows up.
+    if (SeenArrayEquals.insert(&*E.Eq).second) {
+      if (LazyRootsByIndexSort.count(IndexSortKey))
+        witnessArrayEqual(E);
+      else
+        UnwitnessedArrayEquals[IndexSortKey].push_back(E);
     }
+    return E.Eq;
   }
   SMTExprRef theExp = mkEqualImpl(LHS, RHS);
   assert(theExp->isBoolSort());
@@ -949,58 +1010,22 @@ SMTExprRef SMTSolverImpl::mkEqual(const SMTExprRef &LHS,
   }
   return theExp;
 }
-CAMADA_DEFINE_SIMPLE_BINARY_WRAPPER(SMTExprRef, mkImplies,
-                                    requireBoolSameSort(LHS, RHS),
-                                    mkImpliesImpl(LHS, RHS),
-                                    assert(theExp->isBoolSort()))
-CAMADA_DEFINE_SIMPLE_BINARY_WRAPPER(SMTExprRef, mkAnd,
-                                    requireBoolSameSort(LHS, RHS),
-                                    mkAndImpl(LHS, RHS),
-                                    assert(theExp->isBoolSort()))
-CAMADA_DEFINE_SIMPLE_BINARY_WRAPPER(SMTExprRef, mkOr,
-                                    requireBoolSameSort(LHS, RHS),
-                                    mkOrImpl(LHS, RHS),
-                                    assert(theExp->isBoolSort()))
-CAMADA_DEFINE_SIMPLE_BINARY_WRAPPER(SMTExprRef, mkXor,
-                                    requireBoolSameSort(LHS, RHS),
-                                    mkXorImpl(LHS, RHS),
-                                    assert(theExp->isBoolSort()))
-CAMADA_DEFINE_SIMPLE_BINARY_WRAPPER(SMTExprRef, mkArithAdd,
-                                    requireArithSameSort(LHS, RHS),
-                                    mkArithAddImpl(LHS, RHS),
-                                    assert(theExp->Sort == LHS->Sort))
-CAMADA_DEFINE_SIMPLE_BINARY_WRAPPER(SMTExprRef, mkArithSub,
-                                    requireArithSameSort(LHS, RHS),
-                                    mkArithSubImpl(LHS, RHS),
-                                    assert(theExp->Sort == LHS->Sort))
-CAMADA_DEFINE_SIMPLE_BINARY_WRAPPER(SMTExprRef, mkArithMul,
-                                    requireArithSameSort(LHS, RHS),
-                                    mkArithMulImpl(LHS, RHS),
-                                    assert(theExp->Sort == LHS->Sort))
-CAMADA_DEFINE_SIMPLE_BINARY_WRAPPER(SMTExprRef, mkArithDiv,
-                                    requireArithSameSort(LHS, RHS),
-                                    mkArithDivImpl(LHS, RHS),
-                                    assert(theExp->Sort == LHS->Sort))
+CAMADA_BOOL_BINARY(mkImplies)
+CAMADA_BOOL_BINARY(mkAnd)
+CAMADA_BOOL_BINARY(mkOr)
+CAMADA_BOOL_BINARY(mkXor)
+CAMADA_ARITH_BINARY(mkArithAdd)
+CAMADA_ARITH_BINARY(mkArithSub)
+CAMADA_ARITH_BINARY(mkArithMul)
+CAMADA_ARITH_BINARY(mkArithDiv)
 CAMADA_DEFINE_SIMPLE_BINARY_WRAPPER(SMTExprRef, mkArithMod,
                                     requireIntSameSort(LHS, RHS),
                                     mkArithModImpl(LHS, RHS),
                                     assert(theExp->isIntSort()))
-CAMADA_DEFINE_SIMPLE_BINARY_WRAPPER(SMTExprRef, mkArithLt,
-                                    requireArithSameSort(LHS, RHS),
-                                    mkArithLtImpl(LHS, RHS),
-                                    assert(theExp->isBoolSort()))
-CAMADA_DEFINE_SIMPLE_BINARY_WRAPPER(SMTExprRef, mkArithGt,
-                                    requireArithSameSort(LHS, RHS),
-                                    mkArithGtImpl(LHS, RHS),
-                                    assert(theExp->isBoolSort()))
-CAMADA_DEFINE_SIMPLE_BINARY_WRAPPER(SMTExprRef, mkArithLe,
-                                    requireArithSameSort(LHS, RHS),
-                                    mkArithLeImpl(LHS, RHS),
-                                    assert(theExp->isBoolSort()))
-CAMADA_DEFINE_SIMPLE_BINARY_WRAPPER(SMTExprRef, mkArithGe,
-                                    requireArithSameSort(LHS, RHS),
-                                    mkArithGeImpl(LHS, RHS),
-                                    assert(theExp->isBoolSort()))
+CAMADA_ARITH_PREDICATE(mkArithLt)
+CAMADA_ARITH_PREDICATE(mkArithGt)
+CAMADA_ARITH_PREDICATE(mkArithLe)
+CAMADA_ARITH_PREDICATE(mkArithGe)
 
 CAMADA_DEFINE_DERIVED_BINARY_IMPL(mkBVXnorImpl,
                                   mkBVNotImpl(mkBVXorImpl(LHS, RHS)), BVXnor)
@@ -1011,58 +1036,32 @@ CAMADA_DEFINE_DERIVED_BINARY_IMPL(mkBVNandImpl,
 CAMADA_DEFINE_DERIVED_BINARY_IMPL(mkImpliesImpl, mkOrImpl(mkNotImpl(LHS), RHS),
                                   Implies)
 
-CAMADA_DEFINE_SIMPLE_BINARY_WRAPPER(SMTExprRef, mkFPLt,
-                                    requireFPSameSort(LHS, RHS),
-                                    usesBVFPEncoding(LHS)
-                                        ? SMTSolverImpl::mkFPLtImpl(LHS, RHS)
-                                        : mkFPLtImpl(LHS, RHS),
-                                    assert(theExp->isBoolSort()))
-CAMADA_DEFINE_SIMPLE_BINARY_WRAPPER(SMTExprRef, mkFPGt,
-                                    requireFPSameSort(LHS, RHS),
-                                    usesBVFPEncoding(LHS)
-                                        ? SMTSolverImpl::mkFPGtImpl(LHS, RHS)
-                                        : mkFPGtImpl(LHS, RHS),
-                                    assert(theExp->isBoolSort()))
-CAMADA_DEFINE_SIMPLE_BINARY_WRAPPER(SMTExprRef, mkFPLe,
-                                    requireFPSameSort(LHS, RHS),
-                                    usesBVFPEncoding(LHS)
-                                        ? SMTSolverImpl::mkFPLeImpl(LHS, RHS)
-                                        : mkFPLeImpl(LHS, RHS),
-                                    assert(theExp->isBoolSort()))
-CAMADA_DEFINE_SIMPLE_BINARY_WRAPPER(SMTExprRef, mkFPGe,
-                                    requireFPSameSort(LHS, RHS),
-                                    usesBVFPEncoding(LHS)
-                                        ? SMTSolverImpl::mkFPGeImpl(LHS, RHS)
-                                        : mkFPGeImpl(LHS, RHS),
-                                    assert(theExp->isBoolSort()))
-CAMADA_DEFINE_SIMPLE_BINARY_WRAPPER(SMTExprRef, mkFPEqual,
-                                    requireFPSameSort(LHS, RHS),
-                                    usesBVFPEncoding(LHS)
-                                        ? SMTSolverImpl::mkFPEqualImpl(LHS, RHS)
-                                        : mkFPEqualImpl(LHS, RHS),
-                                    assert(theExp->isBoolSort()))
+CAMADA_DEFINE_FP_BINARY_PREDICATE(mkFPLt, mkFPLtImpl)
+CAMADA_DEFINE_FP_BINARY_PREDICATE(mkFPGt, mkFPGtImpl)
+CAMADA_DEFINE_FP_BINARY_PREDICATE(mkFPLe, mkFPLeImpl)
+CAMADA_DEFINE_FP_BINARY_PREDICATE(mkFPGe, mkFPGeImpl)
+CAMADA_DEFINE_FP_BINARY_PREDICATE(mkFPEqual, mkFPEqualImpl)
 
 #undef CAMADA_DEFINE_SIMPLE_BINARY_WRAPPER
 
-CAMADA_DEFINE_SIMPLE_UNARY_WRAPPER(
-    SMTExprRef, mkBVNeg, requireBVSort(Exp, "Expected bit-vector expression"),
-    mkBVNegImpl(Exp), assert(theExp->Sort == Exp->Sort))
+CAMADA_DEFINE_SIMPLE_UNARY_WRAPPER(SMTExprRef, mkBVNeg, requireBVSort(Exp),
+                                   mkBVNegImpl(Exp),
+                                   assert(theExp->Sort == Exp->Sort))
 
-CAMADA_DEFINE_SIMPLE_UNARY_WRAPPER(
-    SMTExprRef, mkBVNot, requireBVSort(Exp, "Expected bit-vector expression"),
-    mkBVNotImpl(Exp), assert(theExp->Sort == Exp->Sort))
+CAMADA_DEFINE_SIMPLE_UNARY_WRAPPER(SMTExprRef, mkBVNot, requireBVSort(Exp),
+                                   mkBVNotImpl(Exp),
+                                   assert(theExp->Sort == Exp->Sort))
 
-CAMADA_DEFINE_SIMPLE_UNARY_WRAPPER(
-    SMTExprRef, mkNot, requireBoolSort(Exp, "Expected boolean expression"),
-    mkNotImpl(Exp), assert(theExp->isBoolSort()))
+CAMADA_DEFINE_SIMPLE_UNARY_WRAPPER(SMTExprRef, mkNot, requireBoolSort(Exp),
+                                   mkNotImpl(Exp), assert(theExp->isBoolSort()))
 
-CAMADA_DEFINE_SIMPLE_UNARY_WRAPPER(
-    SMTExprRef, mkArithNeg,
-    requireArithSort(Exp, "Expected arithmetic expression"),
-    mkArithNegImpl(Exp), assert(theExp->Sort == Exp->Sort))
+CAMADA_DEFINE_SIMPLE_UNARY_WRAPPER(SMTExprRef, mkArithNeg,
+                                   requireArithSort(Exp), mkArithNegImpl(Exp),
+                                   assert(theExp->Sort == Exp->Sort))
 
 SMTExprRef SMTSolverImpl::mkArithShl(const SMTExprRef &Exp, unsigned Amount) {
-  requireIntSort(Exp, "Expected integer expression");
+  requireOwned(Exp);
+  requireIntSort(Exp);
   SMTExprRef theExp = mkArithShlImpl(Exp, Amount);
   assert(theExp->isIntSort());
   return theExp;
@@ -1070,30 +1069,31 @@ SMTExprRef SMTSolverImpl::mkArithShl(const SMTExprRef &Exp, unsigned Amount) {
 
 SMTExprRef SMTSolverImpl::mkArithShl(const SMTExprRef &LHS,
                                      const SMTExprRef &RHS) {
-  requireIntSort(LHS, "Expected integer expression");
-  requireIntSort(RHS, "Expected integer shift amount");
+  requireOwned(LHS);
+  requireOwned(RHS);
+  requireIntSort(LHS);
+  requireIntSort(RHS);
   SMTExprRef theExp = mkArithShlImpl(LHS, RHS);
   assert(theExp->isIntSort());
   return theExp;
 }
 
-CAMADA_DEFINE_SIMPLE_UNARY_WRAPPER(
-    SMTExprRef, mkInt2Real, requireIntSort(Exp, "Expected integer expression"),
-    mkInt2RealImpl(Exp), assert(theExp->isRealSort()))
+CAMADA_DEFINE_SIMPLE_UNARY_WRAPPER(SMTExprRef, mkInt2Real, requireIntSort(Exp),
+                                   mkInt2RealImpl(Exp),
+                                   assert(theExp->isRealSort()))
 
-CAMADA_DEFINE_SIMPLE_UNARY_WRAPPER(
-    SMTExprRef, mkReal2Int,
-    requireArithSort(Exp, "Expected arithmetic expression"),
-    mkReal2IntImpl(Exp), assert(theExp->isIntSort()))
+CAMADA_DEFINE_SIMPLE_UNARY_WRAPPER(SMTExprRef, mkReal2Int,
+                                   requireArithSort(Exp), mkReal2IntImpl(Exp),
+                                   assert(theExp->isIntSort()))
 
-CAMADA_DEFINE_SIMPLE_UNARY_WRAPPER(
-    SMTExprRef, mkIsInt,
-    requireArithSort(Exp, "Expected arithmetic expression"), mkIsIntImpl(Exp),
-    assert(theExp->isBoolSort()))
+CAMADA_DEFINE_SIMPLE_UNARY_WRAPPER(SMTExprRef, mkIsInt, requireArithSort(Exp),
+                                   mkIsIntImpl(Exp),
+                                   assert(theExp->isBoolSort()))
 
 SMTExprRef SMTSolverImpl::mkInt2BV(const SMTExprRef &Exp, unsigned Width) {
+  requireOwned(Exp);
   fatalErrorIf(Width == 0, "Bit-vector width must be non-zero");
-  requireIntSort(Exp, "Expected integer expression");
+  requireIntSort(Exp);
   SMTExprRef theExp = mkInt2BVImpl(Exp, Width);
   assert(theExp->isBVSort());
   assert(theExp->getWidth() == Width);
@@ -1101,7 +1101,8 @@ SMTExprRef SMTSolverImpl::mkInt2BV(const SMTExprRef &Exp, unsigned Width) {
 }
 
 SMTExprRef SMTSolverImpl::mkBV2Int(const SMTExprRef &Exp, bool IsSigned) {
-  requireBVSort(Exp, "Expected bit-vector expression");
+  requireOwned(Exp);
+  requireBVSort(Exp);
   SMTExprRef theExp = mkBV2IntImpl(Exp, IsSigned);
   assert(theExp->isIntSort());
   return theExp;
@@ -1109,8 +1110,11 @@ SMTExprRef SMTSolverImpl::mkBV2Int(const SMTExprRef &Exp, bool IsSigned) {
 
 SMTExprRef SMTSolverImpl::mkIte(const SMTExprRef &Cond, const SMTExprRef &T,
                                 const SMTExprRef &F) {
-  requireBoolSort(Cond, "Expected boolean condition");
-  requireSameSort(T, F, "Expected ITE branches with same sort");
+  requireOwned(Cond);
+  requireOwned(T);
+  requireOwned(F);
+  requireBoolSort(Cond);
+  requireSameSort(T, F, "ITE branch");
   // Tuple-sorted branches on backends without native datatype support
   // route through the Camada lowering, which builds an Ite-kind tuple
   // node that distributes selection over its fields lazily.
@@ -1118,8 +1122,7 @@ SMTExprRef SMTSolverImpl::mkIte(const SMTExprRef &Cond, const SMTExprRef &T,
     return mkCamadaTupleIte(*this, Cond, T, F);
   // Decomposed tuple arrays ite leaf-wise; the per-leaf ites re-enter
   // this wrapper, so the lazy-root union tracking below applies per leaf.
-  if (!nativeTupleSupport() && T->Sort->isArraySort() &&
-      sortContainsTuple(T->Sort->getElementSort()))
+  if (lowersTuples(T->Sort))
     return mkCamadaTupleArrayIte(*this, Cond, T, F);
   if (arrayMode() == ArrayEncoding::Ackermann && T->Sort->isArraySort())
     return mkAckArrayIte(Cond, T, F);
@@ -1144,6 +1147,7 @@ CAMADA_DEFINE_BV_EXTEND_WRAPPER(mkBVZeroExt, mkBVZeroExtImpl, "zero")
 
 SMTExprRef SMTSolverImpl::mkBVExtract(unsigned High, unsigned Low,
                                       const SMTExprRef &Exp) {
+  requireOwned(Exp);
   fatalErrorIf(!Exp->isBVSort() && !Exp->isFPSort(),
                "Expected bit-vector or floating-point expression");
   fatalErrorIf(High < Low, "Bit-vector extract high bit is below low bit");
@@ -1158,8 +1162,10 @@ SMTExprRef SMTSolverImpl::mkBVExtract(unsigned High, unsigned Low,
 
 SMTExprRef SMTSolverImpl::mkBVConcat(const SMTExprRef &LHS,
                                      const SMTExprRef &RHS) {
-  requireBVSort(LHS, "Expected bit-vector expression");
-  requireBVSort(RHS, "Expected bit-vector expression");
+  requireOwned(LHS);
+  requireOwned(RHS);
+  requireBVSort(LHS);
+  requireBVSort(RHS);
   fatalErrorIf(LHS->getWidth() >
                    std::numeric_limits<unsigned>::max() - RHS->getWidth(),
                "Bit-vector concatenation width overflow");
@@ -1168,54 +1174,41 @@ SMTExprRef SMTSolverImpl::mkBVConcat(const SMTExprRef &LHS,
   return theExp;
 }
 
-CAMADA_DEFINE_SIMPLE_UNARY_WRAPPER(
-    SMTExprRef, mkBVRedOr, requireBVSort(Exp, "Expected bit-vector expression"),
-    mkBVRedOrImpl(Exp), assert(theExp->getWidth() == 1))
+CAMADA_DEFINE_SIMPLE_UNARY_WRAPPER(SMTExprRef, mkBVRedOr, requireBVSort(Exp),
+                                   mkBVRedOrImpl(Exp),
+                                   assert(theExp->getWidth() == 1))
 
-CAMADA_DEFINE_SIMPLE_UNARY_WRAPPER(
-    SMTExprRef, mkBVRedAnd,
-    requireBVSort(Exp, "Expected bit-vector expression"), mkBVRedAndImpl(Exp),
-    assert(theExp->getWidth() == 1))
+CAMADA_DEFINE_SIMPLE_UNARY_WRAPPER(SMTExprRef, mkBVRedAnd, requireBVSort(Exp),
+                                   mkBVRedAndImpl(Exp),
+                                   assert(theExp->getWidth() == 1))
 
-CAMADA_DEFINE_FP_UNARY_WRAPPER(
-    mkFPAbs, mkFPAbsImpl,
-    requireFPSort(Exp, "Expected floating-point expression"),
-    assert(theExp->Sort == Exp->Sort))
+CAMADA_DEFINE_FP_UNARY_WRAPPER(mkFPAbs, mkFPAbsImpl, requireFPSort(Exp),
+                               assert(theExp->Sort == Exp->Sort))
 
 SMTExprRef SMTSolverImpl::mkFPNeg(const SMTExprRef &Exp,
                                   FPNegBehavior Behavior) {
-  requireFPSort(Exp, "Expected floating-point expression");
-  SMTExprRef theExp = usesBVFPEncoding(Exp)
-                          ? SMTSolverImpl::mkFPNegImpl(Exp, Behavior)
-                          : mkFPNegImpl(Exp, Behavior);
+  requireOwned(Exp);
+  requireFPSort(Exp);
+  SMTExprRef theExp =
+      CAMADA_FP_DISPATCH(usesBVFPEncoding(Exp), mkFPNegImpl, Exp, Behavior);
   assert(theExp->Sort == Exp->Sort);
   return theExp;
 }
 
-CAMADA_DEFINE_FP_UNARY_WRAPPER(
-    mkFPIsInfinite, mkFPIsInfiniteImpl,
-    requireFPSort(Exp, "Expected floating-point expression"),
-    assert(theExp->isBoolSort()))
+CAMADA_DEFINE_FP_UNARY_WRAPPER(mkFPIsInfinite, mkFPIsInfiniteImpl,
+                               requireFPSort(Exp), assert(theExp->isBoolSort()))
 
-CAMADA_DEFINE_FP_UNARY_WRAPPER(
-    mkFPIsNaN, mkFPIsNaNImpl,
-    requireFPSort(Exp, "Expected floating-point expression"),
-    assert(theExp->isBoolSort()))
+CAMADA_DEFINE_FP_UNARY_WRAPPER(mkFPIsNaN, mkFPIsNaNImpl, requireFPSort(Exp),
+                               assert(theExp->isBoolSort()))
 
-CAMADA_DEFINE_FP_UNARY_WRAPPER(
-    mkFPIsSubnormal, mkFPIsSubnormalImpl,
-    requireFPSort(Exp, "Expected floating-point expression"),
-    assert(theExp->isBoolSort()))
+CAMADA_DEFINE_FP_UNARY_WRAPPER(mkFPIsSubnormal, mkFPIsSubnormalImpl,
+                               requireFPSort(Exp), assert(theExp->isBoolSort()))
 
-CAMADA_DEFINE_FP_UNARY_WRAPPER(
-    mkFPIsNormal, mkFPIsNormalImpl,
-    requireFPSort(Exp, "Expected floating-point expression"),
-    assert(theExp->isBoolSort()))
+CAMADA_DEFINE_FP_UNARY_WRAPPER(mkFPIsNormal, mkFPIsNormalImpl,
+                               requireFPSort(Exp), assert(theExp->isBoolSort()))
 
-CAMADA_DEFINE_FP_UNARY_WRAPPER(
-    mkFPIsZero, mkFPIsZeroImpl,
-    requireFPSort(Exp, "Expected floating-point expression"),
-    assert(theExp->isBoolSort()))
+CAMADA_DEFINE_FP_UNARY_WRAPPER(mkFPIsZero, mkFPIsZeroImpl, requireFPSort(Exp),
+                               assert(theExp->isBoolSort()))
 
 CAMADA_DEFINE_FP_UNARY_WRAPPER(
     mkFPIsNegative, mkFPIsNegativeImpl,
@@ -1233,10 +1226,11 @@ CAMADA_DEFINE_FP_RM_BINARY_WRAPPER(mkFPDiv, mkFPDivImpl)
 
 SMTExprRef SMTSolverImpl::mkFPRem(const SMTExprRef &LHS,
                                   const SMTExprRef &RHS) {
+  requireOwned(LHS);
+  requireOwned(RHS);
   requireFPSameSort(LHS, RHS);
-  SMTExprRef theExp = usesBVFPEncoding(LHS)
-                          ? SMTSolverImpl::mkFPRemImpl(LHS, RHS)
-                          : mkFPRemImpl(LHS, RHS);
+  SMTExprRef theExp =
+      CAMADA_FP_DISPATCH(usesBVFPEncoding(LHS), mkFPRemImpl, LHS, RHS);
   assert(theExp->Sort == LHS->Sort);
   return theExp;
 }
@@ -1246,72 +1240,52 @@ CAMADA_DEFINE_FP_RM_BINARY_WRAPPER(mkFPAdd, mkFPAddImpl)
 CAMADA_DEFINE_FP_RM_BINARY_WRAPPER(mkFPSub, mkFPSubImpl)
 
 SMTExprRef SMTSolverImpl::mkFPSqrt(const SMTExprRef &Exp, const SMTExprRef &R) {
-  requireFPSort(Exp, "Expected floating-point expression");
+  requireOwned(Exp);
+  requireOwned(R);
+  requireFPSort(Exp);
   requireMatchingFPAndRMEncoding(Exp, R);
-  SMTExprRef theExp = usesBVFPEncoding(Exp)
-                          ? SMTSolverImpl::mkFPSqrtImpl(Exp, R)
-                          : mkFPSqrtImpl(Exp, R);
+  SMTExprRef theExp =
+      CAMADA_FP_DISPATCH(usesBVFPEncoding(Exp), mkFPSqrtImpl, Exp, R);
   assert(theExp->Sort == Exp->Sort);
   return theExp;
 }
 
 SMTExprRef SMTSolverImpl::mkFPFMA(const SMTExprRef &X, const SMTExprRef &Y,
                                   const SMTExprRef &Z, const SMTExprRef &R) {
+  requireOwned(X);
+  requireOwned(Y);
+  requireOwned(Z);
+  requireOwned(R);
   requireFPSameSortAndRM(X, Y, R);
-  requireSameSort(Y, Z, "Expected floating-point expressions with same sort");
-  SMTExprRef theExp = usesBVFPEncoding(X)
-                          ? SMTSolverImpl::mkFPFMAImpl(X, Y, Z, R)
-                          : mkFPFMAImpl(X, Y, Z, R);
+  requireSameSort(Y, Z, "floating-point");
+  SMTExprRef theExp =
+      CAMADA_FP_DISPATCH(usesBVFPEncoding(X), mkFPFMAImpl, X, Y, Z, R);
   assert(theExp->Sort == Z->Sort);
   return theExp;
 }
 
 SMTExprRef SMTSolverImpl::mkFPToFP(const SMTExprRef &From, const SMTSortRef &To,
                                    const SMTExprRef &R) {
-  requireFPSort(From, "Expected floating-point expression");
-  requireFPSort(To, "Expected floating-point target sort");
-  requireRMSort(R, "Expected rounding-mode expression");
+  requireOwned(From);
+  requireOwned(To);
+  requireOwned(R);
+  requireFPSort(From);
+  requireFPSort(To);
+  requireRMSort(R);
   fatalErrorIf(usesBVFPEncoding(From) != usesBVFPEncoding(To),
                "Floating-point source and target use different encodings");
   fatalErrorIf(
       usesBVFPEncoding(To) != usesBVRMEncoding(R),
       "Floating-point target and rounding mode use different encodings");
-  SMTExprRef theExp = usesBVFPEncoding(To)
-                          ? SMTSolverImpl::mkFPToFPImpl(From, To, R)
-                          : mkFPToFPImpl(From, To, R);
+  SMTExprRef theExp =
+      CAMADA_FP_DISPATCH(usesBVFPEncoding(To), mkFPToFPImpl, From, To, R);
   assert(theExp->Sort == To);
   return theExp;
 }
 
-SMTExprRef SMTSolverImpl::mkSBVToFP(const SMTExprRef &From,
-                                    const SMTSortRef &To, const SMTExprRef &R) {
-  requireBVSort(From, "Expected bit-vector expression");
-  requireFPSort(To, "Expected floating-point target sort");
-  requireRMSort(R, "Expected rounding-mode expression");
-  fatalErrorIf(
-      usesBVFPEncoding(To) != usesBVRMEncoding(R),
-      "Floating-point target and rounding mode use different encodings");
-  SMTExprRef theExp = usesBVFPEncoding(To)
-                          ? SMTSolverImpl::mkSBVToFPImpl(From, To, R)
-                          : mkSBVToFPImpl(From, To, R);
-  assert(theExp->Sort == To);
-  return theExp;
-}
+CAMADA_DEFINE_BV_TO_FP_WRAPPER(mkSBVToFP, mkSBVToFPImpl)
 
-SMTExprRef SMTSolverImpl::mkUBVToFP(const SMTExprRef &From,
-                                    const SMTSortRef &To, const SMTExprRef &R) {
-  requireBVSort(From, "Expected bit-vector expression");
-  requireFPSort(To, "Expected floating-point target sort");
-  requireRMSort(R, "Expected rounding-mode expression");
-  fatalErrorIf(
-      usesBVFPEncoding(To) != usesBVRMEncoding(R),
-      "Floating-point target and rounding mode use different encodings");
-  SMTExprRef theExp = usesBVFPEncoding(To)
-                          ? SMTSolverImpl::mkUBVToFPImpl(From, To, R)
-                          : mkUBVToFPImpl(From, To, R);
-  assert(theExp->Sort == To);
-  return theExp;
-}
+CAMADA_DEFINE_BV_TO_FP_WRAPPER(mkUBVToFP, mkUBVToFPImpl)
 
 CAMADA_DEFINE_FP_TO_BV_WRAPPER(mkFPToSBV, mkFPToSBVImpl)
 
@@ -1319,32 +1293,32 @@ CAMADA_DEFINE_FP_TO_BV_WRAPPER(mkFPToUBV, mkFPToUBVImpl)
 
 SMTExprRef SMTSolverImpl::mkFPToIntegral(const SMTExprRef &From,
                                          const SMTExprRef &R) {
-  requireFPSort(From, "Expected floating-point expression");
+  requireOwned(From);
+  requireOwned(R);
+  requireFPSort(From);
   requireMatchingFPAndRMEncoding(From, R);
-  SMTExprRef theExp = usesBVFPEncoding(From)
-                          ? SMTSolverImpl::mkFPToIntegralImpl(From, R)
-                          : mkFPToIntegralImpl(From, R);
+  SMTExprRef theExp =
+      CAMADA_FP_DISPATCH(usesBVFPEncoding(From), mkFPToIntegralImpl, From, R);
   assert(theExp->isFPSort());
   return theExp;
 }
 
 SMTExprRef SMTSolverImpl::mkArraySelect(const SMTExprRef &Array,
                                         const SMTExprRef &Index) {
-  fatalErrorIf(!Array->isArraySort(), "Expected array expression");
-  fatalErrorIf(Array->Sort->getIndexSort() != Index->Sort,
-               "Expected array index with matching sort");
+  requireOwned(Array);
+  requireOwned(Index);
+  requireArrayIndex(Array, Index);
   // Decomposed tuple arrays select leaf-wise; the per-leaf selects below
   // re-enter this wrapper, so observation/lazy instantiation happens per
   // leaf.
-  if (!nativeTupleSupport() && sortContainsTuple(Array->Sort->getElementSort()))
+  if (lowersTuples(Array->Sort))
     return mkCamadaTupleArraySelect(*this, Array, Index);
   if (!InLazyModelQuery)
     observeArrayIndex(Index);
   if (arrayMode() == ArrayEncoding::Ackermann) {
-    // Selects built for model evaluation must not mint reads or emit
-    // axioms; resolve them against the model instead.
-    SMTExprRef theExp = InLazyModelQuery ? resolveAckArrayElement(Array, Index)
-                                         : mkAckArraySelect(Array, Index);
+    // No InLazyModelQuery arm: only getArrayElement's non-Ackermann tail
+    // sets the flag, and the array mode is fixed per solver.
+    SMTExprRef theExp = mkAckArraySelect(Array, Index);
     assert(theExp->Sort == Array->Sort->getElementSort());
     return theExp;
   }
@@ -1356,15 +1330,21 @@ SMTExprRef SMTSolverImpl::mkArraySelect(const SMTExprRef &Array,
 SMTExprRef SMTSolverImpl::mkArrayStore(const SMTExprRef &Array,
                                        const SMTExprRef &Index,
                                        const SMTExprRef &Element) {
-  fatalErrorIf(!Array->isArraySort(), "Expected array expression");
-  fatalErrorIf(Array->Sort->getIndexSort() != Index->Sort,
-               "Expected array index with matching sort");
-  fatalErrorIf(Array->Sort->getElementSort() != Element->Sort,
-               "Expected array element with matching sort");
+  requireOwned(Array);
+  requireOwned(Index);
+  requireOwned(Element);
+  requireArrayIndex(Array, Index);
+  requireSortOf(Array->Sort->getElementSort(), Element, "array element");
   // Decomposed tuple arrays store leaf-wise; the per-leaf stores re-enter
   // this wrapper, so the lazy guards/tracking below apply per leaf.
-  if (!nativeTupleSupport() && sortContainsTuple(Array->Sort->getElementSort()))
+  if (lowersTuples(Array->Sort))
     return mkCamadaTupleArrayStore(*this, Array, Index, Element);
+  // A store index is an index the formula constrains, exactly like a select
+  // index: without observing it, encoded array equality never instantiates
+  // congruence there and a model can satisfy the equality by picking a
+  // witness away from it (store(a,i,1) == store(a,i,2) answered SAT).
+  if (!InLazyModelQuery)
+    observeArrayIndex(Index);
   fatalErrorIf(!LazyConstArrayRoots.empty() && reachesLazyArray(Element),
                "Storing a lazily lowered constant array inside another array "
                "is not supported");
@@ -1400,6 +1380,49 @@ bool SMTSolverImpl::reachesLazyArray(const SMTExprRef &Exp) const {
          LazyConstArrayReach.count(&*Exp) != 0;
 }
 
+void SMTSolverImpl::witnessArrayEqual(const NativeArrayEqual &E) {
+  // The standard reduction: a fresh witness index per equality, the
+  // universally valid lemma
+  //   LHS = RHS  \/  select(LHS, K) != select(RHS, K)
+  // and default instantiation at K (done by mkArraySelect below). Any
+  // model claiming LHS != RHS must now exhibit the difference at K, where
+  // defaults are enforced.
+  SMTExprRef Witness = mkSymbolUnchecked(
+      "__CAMADA_lazyarr_ext" + std::to_string(LazyConstArrayCounter++),
+      E.LHS->Sort->getIndexSort());
+  SMTExprRef SelL = mkArraySelect(E.LHS, Witness);
+  SMTExprRef SelR = mkArraySelect(E.RHS, Witness);
+  SMTExprRef Lemma = mkOr(E.Eq, mkNot(mkEqual(SelL, SelR)));
+  addInternalConstraint(Lemma);
+  LazyConstraintLevels.back().push_back(std::move(Lemma));
+}
+
+void SMTSolverImpl::separateFromOutside(const SMTExprRef &Outside,
+                                        const SMTExprRef &Index,
+                                        std::size_t K) {
+  // Index is the K-th index observed at its sort, not counting Outside.
+  // Keeping Outside apart from the first Size - 1 of them is always
+  // satisfiable. A finite sort can run out of values for it after that,
+  // so on the Size-th, observe every value instead: then none is left
+  // unobserved and Outside has nothing to stand in for.
+  const SMTSortRef &Sort = Index->Sort;
+  std::uint64_t Size = UINT64_MAX;
+  if (Sort->isBoolSort())
+    Size = 2;
+  else if (Sort->isBVSort() && Sort->getWidth() < 64)
+    Size = std::uint64_t(1) << Sort->getWidth();
+  if (K < Size) {
+    SMTExprRef Apart = mkNot(mkEqual(Outside, Index));
+    addConstraint(Apart);
+    LazyConstraintLevels.back().push_back(std::move(Apart));
+  } else if (K == Size) {
+    for (std::uint64_t V = 0; V < Size; ++V)
+      observeArrayIndex(Sort->isBoolSort()
+                            ? mkBool(V != 0)
+                            : mkBVFromDec(static_cast<int64_t>(V), Sort));
+  }
+}
+
 SMTExprRef SMTSolverImpl::mkLazyConstArray(const SMTSortRef &IndexSort,
                                            const SMTExprRef &InitValue) {
   // Nesting (array_of(array_of(v))) is supported: the outer default axiom
@@ -1415,7 +1438,7 @@ SMTExprRef SMTSolverImpl::mkLazyConstArray(const SMTSortRef &IndexSort,
   SMTSortRef ArraySort = mkArraySort(IndexSort, InitValue->Sort);
   SMTExprRef Root = mkSymbolUnchecked(
       "__CAMADA_lazyarr" + std::to_string(LazyConstArrayCounter++), ArraySort);
-  Root = rewrapExprImpl(*Root, Root->Sort, SMTExprKind::ArrayConst);
+  Root = rewrapAs(Root, SMTExprKind::ArrayConst);
   LazyConstArrayRoots.emplace(&*Root, LazyConstArrayRoot{Root, InitValue});
   const SMTSort *IndexSortKey = &*IndexSort;
   LazyRootsByIndexSort[IndexSortKey].push_back(&*Root);
@@ -1428,7 +1451,31 @@ SMTExprRef SMTSolverImpl::mkLazyConstArray(const SMTSortRef &IndexSort,
     for (const SMTExprRef &Index : Observed)
       instantiateLazyDefaultAt(&*Root, Index);
   }
+  ensureOutsideIndex(IndexSort);
   return Root;
+}
+
+void SMTSolverImpl::ensureOutsideIndex(const SMTSortRef &IndexSort) {
+  const SMTSort *IndexSortKey = &*IndexSort;
+  if (OutsideIndexBySort.count(IndexSortKey))
+    return;
+  // The sort's first constant array: witness the equalities built before
+  // it, and give the sort its outside index.
+  if (auto It = UnwitnessedArrayEquals.find(IndexSortKey);
+      It != UnwitnessedArrayEquals.end()) {
+    const std::vector<NativeArrayEqual> Pending = std::move(It->second);
+    UnwitnessedArrayEquals.erase(It);
+    for (const NativeArrayEqual &E : Pending)
+      witnessArrayEqual(E);
+  }
+  SMTExprRef Outside = mkSymbolUnchecked(
+      "__CAMADA_lazyarr_out" + std::to_string(LazyConstArrayCounter++),
+      IndexSort);
+  const std::vector<SMTExprRef> Observed = ObservedIndexesBySort[IndexSortKey];
+  OutsideIndexBySort.emplace(IndexSortKey, Outside);
+  observeArrayIndex(Outside);
+  for (std::size_t K = 0; K < Observed.size(); ++K)
+    separateFromOutside(Outside, Observed[K], K + 1);
 }
 
 void SMTSolverImpl::instantiateLazyDefaultAt(const SMTExpr *RootKey,
@@ -1459,26 +1506,59 @@ void SMTSolverImpl::instantiateLazyDefaultAt(const SMTExpr *RootKey,
   } else {
     Constraint = mkEqual(Sel, Root.Init);
   }
+  // Not model-preserving: this is the first read of the lazy root at this
+  // index, so the select names a term the current model has no value for
+  // and the backend discards the model. Claiming otherwise makes the next
+  // getter throw instead of reporting InvalidUsage.
   addConstraint(Constraint);
   LazyConstraintLevels.back().push_back(std::move(Constraint));
 }
 
 std::string SMTSolverImpl::lazyIndexModelBits(const SMTExprRef &Exp) {
+  auto It = IndexBitsMemo.find(&*Exp);
+  if (It != IndexBitsMemo.end())
+    return It->second;
+  std::string Bits = lazyIndexModelBitsUncached(Exp);
+  // Only cache a real answer: an empty string means "no model yet" or an
+  // unsupported sort, neither of which should stick once a model exists.
+  if (!Bits.empty())
+    IndexBitsMemo.emplace(&*Exp, Bits);
+  return Bits;
+}
+
+std::string SMTSolverImpl::lazyIndexModelBitsUncached(const SMTExprRef &Exp) {
   if (Exp->isBoolSort()) {
     SMTResult<bool> Value = getBool(Exp);
     return Value ? std::string(Value.value() ? "1" : "0") : std::string();
   }
+  if (Exp->isIntSort()) {
+    SMTResult<std::string> Value = getInt(Exp);
+    return Value ? Value.value() : std::string();
+  }
+  if (Exp->isRealSort()) {
+    SMTResult<std::string> Num = getRealNumerator(Exp);
+    SMTResult<std::string> Den = getRealDenominator(Exp);
+    return Num && Den ? Num.value() + "/" + Den.value() : std::string();
+  }
   if (!Exp->isBVSort())
-    return std::string(); // unsupported index sort: backend fallback
+    return std::string(); // unsupported index sort
   SMTResult<std::string> Value = getBVInBin(Exp);
   return Value ? Value.value() : std::string();
 }
 
 void SMTSolverImpl::observeArrayIndex(const SMTExprRef &Index) {
   const SMTSort *SortKey = &*Index->Sort;
-  if (!ObservedIndexSeen.insert({SortKey, &*Index}).second)
+  if (!ObservedIndexSeen.insert(&*Index).second)
     return;
-  ObservedIndexesBySort[SortKey].push_back(Index);
+  std::vector<SMTExprRef> &Observed = ObservedIndexesBySort[SortKey];
+  Observed.push_back(Index);
+  if (auto It = OutsideIndexBySort.find(SortKey);
+      It != OutsideIndexBySort.end() && &*It->second != &*Index) {
+    // Observed counts the outside index too.
+    const std::size_t K = Observed.size() - 1;
+    const SMTExprRef Outside = It->second;
+    separateFromOutside(Outside, Index, K);
+  }
   // Copies throughout: instantiation builds selects that re-enter this
   // function and may register new roots/links/indexes.
   if (auto It = LazyRootsByIndexSort.find(SortKey);
@@ -1502,10 +1582,12 @@ SMTExprRef SMTSolverImpl::mkEncodedArrayEqual(const SMTExprRef &LHS,
       "__CAMADA_arreq" + std::to_string(ArrayEqualCounter++), mkBoolSort());
   // Present the lowering as an Equal node, like the other common-layer
   // lowerings do.
-  EqVar = rewrapExprImpl(*EqVar, EqVar->Sort, SMTExprKind::Equal);
+  EqVar = rewrapAs(EqVar, SMTExprKind::Equal);
   ArrayEqualLinks.push_back(ArrayEqualLink{EqVar, LHS, RHS});
   const SMTSort *IndexSortKey = &*LHS->Sort->getIndexSort();
   ArrayEqualLinksByIndexSort[IndexSortKey].push_back(LinkId);
+  if (AckConstIndexSorts.count(IndexSortKey))
+    ensureOutsideIndex(LHS->Sort->getIndexSort());
 
   // Positive direction at every index already observed at this sort —
   // reads may reach these arrays through derived terms or terms built
@@ -1526,6 +1608,9 @@ SMTExprRef SMTSolverImpl::mkEncodedArrayEqual(const SMTExprRef &LHS,
       LHS->Sort->getIndexSort());
   SMTExprRef Lemma = mkOr(EqVar, mkNot(mkEqual(mkArraySelect(LHS, Witness),
                                                mkArraySelect(RHS, Witness))));
+  // Not model-preserving, unlike the congruence axioms: this mints a fresh
+  // EqVar and witness index, which the current model cannot have values
+  // for, so the model genuinely dies here.
   addConstraint(Lemma);
   LazyConstraintLevels.back().push_back(std::move(Lemma));
   return EqVar;
@@ -1539,8 +1624,40 @@ void SMTSolverImpl::assertArrayEqualCongruence(std::size_t LinkId,
   SMTExprRef Constraint =
       mkImplies(Link.EqVar, mkEqual(mkArraySelect(Link.LHS, Index),
                                     mkArraySelect(Link.RHS, Index)));
-  addConstraint(Constraint);
+  addInternalConstraint(Constraint);
   LazyConstraintLevels.back().push_back(std::move(Constraint));
+}
+
+SMTResult<SMTExprRef> SMTSolverImpl::walkLazyChain(
+    const SMTExpr *Cur,
+    const std::function<SMTExprRef(const LazyArrayStoreStep &,
+                                   const std::string &)> &Visit) {
+  while (true) {
+    if (auto It = LazyArrayStores.find(Cur); It != LazyArrayStores.end()) {
+      const std::string StepBits = lazyIndexModelBits(It->second.Index);
+      if (StepBits.empty())
+        return SMTError{SMTErrorCode::BackendError, backendKind(),
+                        "Could not evaluate a store index while walking a "
+                        "lazily lowered array model"};
+      if (SMTExprRef Found = Visit(It->second, StepBits))
+        return Found;
+      Cur = It->second.Parent;
+      continue;
+    }
+    if (auto It = LazyArrayItes.find(Cur); It != LazyArrayItes.end()) {
+      SMTResult<bool> Cond = getBool(It->second.Cond);
+      if (!Cond)
+        return Cond.error();
+      Cur = Cond.value() ? It->second.TrueArr : It->second.FalseArr;
+      continue;
+    }
+    if (auto It = LazyConstArrayRoots.find(Cur);
+        It != LazyConstArrayRoots.end())
+      return It->second.Init;
+    return SMTError{SMTErrorCode::BackendError, backendKind(),
+                    "Untracked derivation while walking a lazily lowered "
+                    "array model"};
+  }
 }
 
 SMTExprRef SMTSolverImpl::resolveLazyArrayElement(const SMTExprRef &Array,
@@ -1549,40 +1666,20 @@ SMTExprRef SMTSolverImpl::resolveLazyArrayElement(const SMTExprRef &Array,
   // whose defaults were never instantiated, so answer from the tracked
   // derivation chain instead. Returns a null ref when the chain cannot be
   // resolved, in which case the caller falls back to the backend.
-  const auto modelBits = [this](const SMTExprRef &E) {
-    return lazyIndexModelBits(E);
-  };
-
-  const std::string QueryBits = modelBits(Index);
+  const std::string QueryBits = lazyIndexModelBits(Index);
   if (QueryBits.empty())
     return {};
 
-  const SMTExpr *Cur = &*Array;
-  while (true) {
-    if (auto It = LazyArrayStores.find(Cur); It != LazyArrayStores.end()) {
-      const std::string StepBits = modelBits(It->second.Index);
-      if (StepBits.empty())
-        return {};
-      if (StepBits == QueryBits)
-        return It->second.Value;
-      Cur = It->second.Parent;
-      continue;
-    }
-    if (auto It = LazyArrayItes.find(Cur); It != LazyArrayItes.end()) {
-      SMTResult<bool> Cond = getBool(It->second.Cond);
-      if (!Cond)
-        return {};
-      Cur = Cond.value() ? It->second.TrueArr : It->second.FalseArr;
-      continue;
-    }
-    if (auto It = LazyConstArrayRoots.find(Cur);
-        It != LazyConstArrayRoots.end())
-      return It->second.Init;
-    return {};
-  }
+  auto Value = walkLazyChain(
+      &*Array, [&](const LazyArrayStoreStep &Step, const std::string &Bits) {
+        return Bits == QueryBits ? Step.Value : SMTExprRef();
+      });
+  return Value ? Value.value() : SMTExprRef();
 }
 
 SMTExprRef SMTSolverImpl::mkTuple(const std::vector<SMTExprRef> &Elements) {
+  for (const SMTExprRef &E : Elements)
+    requireOwned(E);
   if (!nativeTupleSupport())
     return mkCamadaTuple(*this, Elements);
 
@@ -1607,6 +1704,7 @@ SMTExprRef SMTSolverImpl::mkTuple(const std::vector<SMTExprRef> &Elements) {
 
 SMTExprRef SMTSolverImpl::mkTupleSelect(const SMTExprRef &Tuple,
                                         unsigned Index) {
+  requireOwned(Tuple);
   fatalErrorIf(!Tuple->Sort->isTupleSort(), "Expected tuple expression");
   fatalErrorIf(Index >= Tuple->Sort->getTupleElementSorts().size(),
                "Tuple element index is out of bounds");
@@ -1619,6 +1717,8 @@ SMTExprRef SMTSolverImpl::mkTupleSelect(const SMTExprRef &Tuple,
 
 SMTExprRef SMTSolverImpl::mkTupleUpdate(const SMTExprRef &Tuple, unsigned Index,
                                         const SMTExprRef &Value) {
+  requireOwned(Tuple);
+  requireOwned(Value);
   fatalErrorIf(!Tuple->Sort->isTupleSort(), "Expected tuple expression");
   fatalErrorIf(Index >= Tuple->Sort->getTupleElementSorts().size(),
                "Tuple element index is out of bounds");
@@ -1642,6 +1742,9 @@ SMTExprRef SMTSolverImpl::mkTupleUpdateImpl(const SMTExprRef &Tuple,
 
 SMTExprRef SMTSolverImpl::mkApply(const SMTExprRef &Function,
                                   const std::vector<SMTExprRef> &Args) {
+  requireOwned(Function);
+  for (const SMTExprRef &E : Args)
+    requireOwned(E);
   fatalErrorIf(!Function->isFunctionSort(), "Expected function expression");
   fatalErrorIf(Function->Sort->getDomainSorts().size() != Args.size(),
                "Function application argument count mismatch");
@@ -1664,9 +1767,13 @@ CAMADA_DEFINE_UNSUPPORTED_IMPL(SMTExprRef, mkApplyImpl,
                                "Uninterpreted functions", const SMTExprRef &,
                                const std::vector<SMTExprRef> &)
 
-SMTExprRef SMTSolverImpl::mkForall(const std::vector<SMTExprRef> &Vars,
-                                   const SMTExprRef &Body) {
-  requireBoolSort(Body, "Expected boolean quantifier body");
+// Preconditions shared by both quantifiers.
+void SMTSolverImpl::requireQuantifierOperands(
+    const std::vector<SMTExprRef> &Vars, const SMTExprRef &Body) {
+  requireOwned(Body);
+  for (const SMTExprRef &E : Vars)
+    requireOwned(E);
+  requireBoolSort(Body);
   // Every quantifier is rejected in Ackermann mode, not just those over
   // array terms: a select at a bound index lowers to a nullary read
   // variable, silently losing the dependence on the bound variable, and
@@ -1677,13 +1784,36 @@ SMTExprRef SMTSolverImpl::mkForall(const std::vector<SMTExprRef> &Vars,
   // Encoded tuple variables would reach the backend's mkForallImpl as a
   // CamadaTupleExpr without a backend term, which the backend would
   // then static_cast as one of its own expressions. Reject up front.
-  if (!nativeTupleSupport())
-    for (const auto &V : Vars)
-      fatalErrorIf(sortContainsTuple(V->Sort),
-                   "Quantifiers over tuple-typed (or tuple-involving-array) "
-                   "variables are not yet supported on this backend; see "
-                   "issue #17");
-  SMTExprRef theExp = mkForallImpl(Vars, Body);
+  for (const auto &V : Vars)
+    fatalErrorIf(lowersTuples(V->Sort),
+                 "Quantifiers over tuple-typed (or tuple-involving-array) "
+                 "variables are not yet supported on this backend; see "
+                 "issue #17");
+}
+
+SMTExprRef SMTSolverImpl::isValidBVRM(const SMTExprRef &R) {
+  SMTExprRef Valid = mkEqual(R, mkRM(RM::ROUND_TO_EVEN, FPEncoding::BV));
+  for (const RM Mode : {RM::ROUND_TO_AWAY, RM::ROUND_TO_PLUS_INF,
+                        RM::ROUND_TO_MINUS_INF, RM::ROUND_TO_ZERO})
+    Valid = mkOr(Valid, mkEqual(R, mkRM(Mode, FPEncoding::BV)));
+  return Valid;
+}
+
+// The axiom mkSymbol asserts holds for the free symbol, not for a bound
+// variable of the same name, so quantifiers restrict their own.
+SMTExprRef SMTSolverImpl::validBoundRMs(const std::vector<SMTExprRef> &Vars) {
+  SMTExprRef Valid;
+  for (const SMTExprRef &V : Vars)
+    if (V->Sort->isBVRMSort())
+      Valid = Valid ? mkAnd(Valid, isValidBVRM(V)) : isValidBVRM(V);
+  return Valid;
+}
+
+SMTExprRef SMTSolverImpl::mkForall(const std::vector<SMTExprRef> &Vars,
+                                   const SMTExprRef &Body) {
+  requireQuantifierOperands(Vars, Body);
+  SMTExprRef Valid = validBoundRMs(Vars);
+  SMTExprRef theExp = mkForallImpl(Vars, Valid ? mkImplies(Valid, Body) : Body);
   assert(theExp->isBoolSort());
   return theExp;
 }
@@ -1694,17 +1824,9 @@ CAMADA_DEFINE_UNSUPPORTED_IMPL(SMTExprRef, mkForallImpl, "Quantifiers",
 
 SMTExprRef SMTSolverImpl::mkExists(const std::vector<SMTExprRef> &Vars,
                                    const SMTExprRef &Body) {
-  requireBoolSort(Body, "Expected boolean quantifier body");
-  fatalErrorIf(arrayMode() == ArrayEncoding::Ackermann,
-               "Quantifiers are not supported with the Ackermann array "
-               "encoding (quantifier-free formulas only)");
-  if (!nativeTupleSupport())
-    for (const auto &V : Vars)
-      fatalErrorIf(sortContainsTuple(V->Sort),
-                   "Quantifiers over tuple-typed (or tuple-involving-array) "
-                   "variables are not yet supported on this backend; see "
-                   "issue #17");
-  SMTExprRef theExp = mkExistsImpl(Vars, Body);
+  requireQuantifierOperands(Vars, Body);
+  SMTExprRef Valid = validBoundRMs(Vars);
+  SMTExprRef theExp = mkExistsImpl(Vars, Valid ? mkAnd(Valid, Body) : Body);
   assert(theExp->isBoolSort());
   return theExp;
 }
@@ -1713,25 +1835,20 @@ CAMADA_DEFINE_UNSUPPORTED_IMPL(SMTExprRef, mkExistsImpl, "Quantifiers",
                                const std::vector<SMTExprRef> &,
                                const SMTExprRef &)
 
-CAMADA_DEFINE_MODEL_GETTER(bool, getBool,
-                           requireBoolSort(Exp, "Expected boolean expression"),
-                           getBoolImpl)
+CAMADA_DEFINE_MODEL_GETTER(bool, getBool, requireBoolSort(Exp), getBoolImpl)
 
-CAMADA_DEFINE_MODEL_GETTER(int64_t, getBV,
-                           requireBVSort(Exp, "Expected bit-vector expression"),
-                           getBVImpl)
+CAMADA_DEFINE_MODEL_GETTER(int64_t, getBV, requireBVSort(Exp), getBVImpl)
 
-CAMADA_DEFINE_MODEL_GETTER(uint64_t, getBVUnsigned,
-                           requireBVSort(Exp, "Expected bit-vector expression"),
+CAMADA_DEFINE_MODEL_GETTER(uint64_t, getBVUnsigned, requireBVSort(Exp),
                            getBVUnsignedImpl)
 
-CAMADA_DEFINE_MODEL_GETTER(RM, getRM,
-                           requireRMSort(Exp,
-                                         "Expected rounding-mode expression"),
-                           getRMImpl)
+CAMADA_DEFINE_MODEL_GETTER(RM, getRM, requireRMSort(Exp), getRMImpl)
 
 SMTResult<std::string> SMTSolverImpl::getBVInBin(const SMTExprRef &Exp) {
-  requireBVSort(Exp, "Expected bit-vector expression");
+  requireOwned(Exp);
+  requireBVSort(Exp);
+  if (!ModelAvailable)
+    return noModelError(Exp);
   SMTResult<std::string> result = getBVInBinImpl(Exp);
   if (!result)
     return result.error();
@@ -1739,76 +1856,93 @@ SMTResult<std::string> SMTSolverImpl::getBVInBin(const SMTExprRef &Exp) {
 }
 
 SMTResult<std::string> SMTSolverImpl::getInt(const SMTExprRef &Exp) {
+  requireOwned(Exp);
   fatalErrorIf(!Exp->isIntSort() && !Exp->isRealSort(),
                "Expected integer or real expression");
+  if (!ModelAvailable)
+    return noModelError(Exp);
   return getIntImpl(Exp);
 }
 
 SMTResult<std::pair<std::string, std::string>>
 SMTSolverImpl::getRational(const SMTExprRef &Exp) {
+  requireOwned(Exp);
   fatalErrorIf(!Exp->isRealSort(), "Expected real expression");
+  if (!ModelAvailable)
+    return noModelError(Exp);
   return getRationalImpl(Exp);
 }
 
 SMTResult<std::pair<std::string, std::string>>
 SMTSolverImpl::getRationalImpl(const SMTExprRef &Exp) {
-  return SMTError{SMTErrorCode::UnsupportedOperation, Exp->getBackendKind(),
-                  "Real arithmetic is not supported by this backend"};
+  return unsupportedError(Exp->getBackendKind(),
+                          "Real arithmetic is not supported by this backend");
 }
 
 SMTResult<std::string> SMTSolverImpl::getRealNumerator(const SMTExprRef &Exp) {
-  fatalErrorIf(!Exp->isRealSort(), "Expected real expression");
-  SMTResult<std::pair<std::string, std::string>> result = getRationalImpl(Exp);
-  if (!result)
-    return result.error();
-  return result.value().first;
+  SMTResult<std::pair<std::string, std::string>> Result = getRational(Exp);
+  if (!Result)
+    return Result.error();
+  return Result.value().first;
 }
 
 SMTResult<std::string>
 SMTSolverImpl::getRealDenominator(const SMTExprRef &Exp) {
-  fatalErrorIf(!Exp->isRealSort(), "Expected real expression");
-  SMTResult<std::pair<std::string, std::string>> result = getRationalImpl(Exp);
-  if (!result)
-    return result.error();
-  return result.value().second;
+  SMTResult<std::pair<std::string, std::string>> Result = getRational(Exp);
+  if (!Result)
+    return Result.error();
+  return Result.value().second;
 }
 
 SMTResult<std::string> SMTSolverImpl::getFPInBin(const SMTExprRef &Exp) {
-  requireFPSort(Exp, "Expected floating-point expression");
-  SMTResult<std::string> result = usesBVFPEncoding(Exp)
-                                      ? SMTSolverImpl::getFPInBinImpl(Exp)
-                                      : getFPInBinImpl(Exp);
+  requireOwned(Exp);
+  requireFPSort(Exp);
+  if (!ModelAvailable)
+    return noModelError(Exp);
+  SMTResult<std::string> result =
+      CAMADA_FP_DISPATCH(usesBVFPEncoding(Exp), getFPInBinImpl, Exp);
   if (!result)
     return result.error();
   return addLeadingZeroes(result.value(), Exp->getWidth());
 }
 
-CAMADA_DEFINE_MODEL_GETTER(float, getFP32,
-                           requireFPSort(Exp,
-                                         "Expected floating-point expression"),
-                           getFP32Impl)
+CAMADA_DEFINE_MODEL_GETTER(float, getFP32, requireFPSort(Exp), getFP32Impl)
 
-CAMADA_DEFINE_MODEL_GETTER(double, getFP64,
-                           requireFPSort(Exp,
-                                         "Expected floating-point expression"),
-                           getFP64Impl)
+CAMADA_DEFINE_MODEL_GETTER(double, getFP64, requireFPSort(Exp), getFP64Impl)
 
 SMTResult<SMTExprRef> SMTSolverImpl::getArrayElement(const SMTExprRef &Array,
                                                      const SMTExprRef &Index) {
-  fatalErrorIf(!Array->isArraySort(), "Expected array expression");
-  fatalErrorIf(Array->Sort->getIndexSort() != Index->Sort,
-               "Expected array index with matching sort");
+  requireOwned(Array);
+  requireOwned(Index);
+  requireArrayIndex(Array, Index);
+  if (!ModelAvailable)
+    return noModelError(Array);
   // Decomposed tuple arrays read each leaf at Index and reassemble the
   // per-leaf values into a tuple; the per-leaf reads re-enter this wrapper.
-  if (!nativeTupleSupport() && sortContainsTuple(Array->Sort->getElementSort()))
+  if (lowersTuples(Array->Sort))
     return getCamadaTupleArrayElement(*this, Array, Index);
   // Ackermann-mode arrays have no backend term to evaluate; resolve from
   // the tracked derivation chain and the reads of the equality class.
-  if (arrayMode() == ArrayEncoding::Ackermann)
+  if (arrayMode() == ArrayEncoding::Ackermann) {
+    // The resolver compares indexes by their model bits; report a sort
+    // that has none instead of aborting.
+    if (!lazyCanEvaluateIndexSort(Index->Sort))
+      return ackUnsupportedIndexSort(Array->getBackendKind());
     return resolveAckArrayElement(Array, Index);
+  }
+  auto Outside = OutsideIndexBySort.find(&*Index->Sort);
+  if (Outside != OutsideIndexBySort.end() &&
+      !lazyCanEvaluateIndexSort(Index->Sort))
+    return lazyUnsupportedIndexSort(Array->getBackendKind());
   if (!LazyConstArrayRoots.empty() && reachesLazyArray(Array))
     if (SMTExprRef Resolved = resolveLazyArrayElement(Array, Index))
       return Resolved;
+  // Any other array can still equal a lazy-derived one, and the backend's
+  // model is free at the indexes no default was instantiated at. The
+  // outside index stands in for every one of those, so read it there.
+  SMTExprRef At = Index;
+  if (Outside != OutsideIndexBySort.end() && !isObservedValue(Index))
+    At = Outside->second;
   // RAII: backend model queries can throw (z3::exception,
   // CVC5ApiException); the flag must not stay latched or every later
   // select would silently skip instantiation.
@@ -1818,22 +1952,89 @@ SMTResult<SMTExprRef> SMTSolverImpl::getArrayElement(const SMTExprRef &Array,
     explicit ModelQueryGuard(bool &F) : Flag(F), Saved(F) { F = true; }
     ~ModelQueryGuard() { Flag = Saved; }
   } Guard(InLazyModelQuery);
-  SMTResult<SMTExprRef> theExp = getArrayElementImpl(Array, Index);
+  SMTResult<SMTExprRef> theExp = getArrayElementImpl(Array, At);
   assert(!theExp || theExp.value()->Sort == Array->Sort->getElementSort());
   return theExp;
 }
 
+bool SMTSolverImpl::isObservedValue(const SMTExprRef &Index) {
+  const std::string Bits = lazyIndexModelBits(Index);
+  // No model value: trust the backend's model.
+  if (Bits.empty())
+    return true;
+  const SMTExpr *Outside = &*OutsideIndexBySort.at(&*Index->Sort);
+  for (const SMTExprRef &Observed : ObservedIndexesBySort.at(&*Index->Sort))
+    if (&*Observed != Outside && lazyIndexModelBits(Observed) == Bits)
+      return true;
+  return false;
+}
+
 SMTResult<ArrayModel> SMTSolverImpl::getArrayValues(const SMTExprRef &Array) {
-  fatalErrorIf(!Array->isArraySort(), "Expected array expression");
+  requireOwned(Array);
+  requireArraySort(Array);
+  if (!ModelAvailable)
+    return noModelError(Array);
   // Decomposed tuple arrays zip the per-leaf sparse models into one
   // tuple-valued model; the per-leaf queries re-enter this wrapper.
-  if (!nativeTupleSupport() && sortContainsTuple(Array->Sort->getElementSort()))
+  if (lowersTuples(Array->Sort))
     return getCamadaTupleArrayValues(*this, Array);
-  if (arrayMode() == ArrayEncoding::Ackermann)
+  if (arrayMode() == ArrayEncoding::Ackermann) {
+    // Same limitation getArrayElement screens. Report the capability gap
+    // rather than the BackendError the walk would return, which reads as a
+    // solver malfunction.
+    if (!lazyCanEvaluateIndexSort(Array->Sort->getIndexSort()))
+      return ackUnsupportedIndexSort(Array->getBackendKind());
     return ackArrayModel(Array);
-  if (!LazyConstArrayRoots.empty() && reachesLazyArray(Array))
-    return lazyArrayModel(Array);
-  return getArrayValuesImpl(Array);
+  }
+  auto Outside = OutsideIndexBySort.find(&*Array->Sort->getIndexSort());
+  if (Outside == OutsideIndexBySort.end())
+    return getArrayValuesImpl(Array);
+  if (!lazyCanEvaluateIndexSort(Array->Sort->getIndexSort()))
+    return lazyUnsupportedIndexSort(Array->getBackendKind());
+  const bool LazyDerived = reachesLazyArray(Array);
+  if (LazyDerived)
+    if (SMTResult<ArrayModel> Model = lazyArrayModel(Array))
+      return Model;
+  // ponytail: reads element by element only for the sorts every backend's
+  // getArrayElement reads; other element sorts keep the old model.
+  const SMTSortRef &Elem = Array->Sort->getElementSort();
+  if (Elem->isBoolSort() || Elem->isBVSort() || Elem->isFPSort() ||
+      Elem->isRMSort())
+    return outsideArrayModel(Array, Outside->second);
+  return LazyDerived ? lazyArrayModel(Array) : getArrayValuesImpl(Array);
+}
+
+// The outside index stands in for every index value the formula never
+// observed, so read the array there for the base and at each observed
+// index for the entries.
+SMTResult<ArrayModel>
+SMTSolverImpl::outsideArrayModel(const SMTExprRef &Array,
+                                 const SMTExprRef &Outside) {
+  ArrayModel Model;
+  SMTResult<SMTExprRef> Base = getArrayElement(Array, Outside);
+  if (!Base)
+    return Base.error();
+  Model.Base = Base.value();
+  // ponytail: one entry per observed index of the sort, read or not by
+  // this array; track indexes per array if models get too large.
+  std::set<std::string> Seen;
+  const std::vector<SMTExprRef> Observed =
+      ObservedIndexesBySort.at(&*Outside->Sort);
+  for (const SMTExprRef &Index : Observed) {
+    if (&*Index == &*Outside)
+      continue;
+    const std::string Bits = lazyIndexModelBits(Index);
+    if (Bits.empty())
+      return SMTError{SMTErrorCode::BackendError, backendKind(),
+                      "Could not evaluate an observed array index"};
+    if (!Seen.insert(Bits).second)
+      continue;
+    SMTResult<SMTExprRef> Value = getArrayElement(Array, Index);
+    if (!Value)
+      return Value.error();
+    Model.Entries.emplace_back(Index, Value.value());
+  }
+  return Model;
 }
 
 SMTResult<ArrayModel> SMTSolverImpl::lazyArrayModel(const SMTExprRef &Array) {
@@ -1844,43 +2045,78 @@ SMTResult<ArrayModel> SMTSolverImpl::lazyArrayModel(const SMTExprRef &Array) {
   // reached root's initializer becomes the default.
   ArrayModel Model;
   std::set<std::string> SeenIndexBits;
-  const SMTExpr *Cur = &*Array;
-  while (true) {
-    if (auto It = LazyArrayStores.find(Cur); It != LazyArrayStores.end()) {
-      const std::string StepBits = lazyIndexModelBits(It->second.Index);
-      if (StepBits.empty())
-        return SMTError{SMTErrorCode::BackendError,
-                        CachedBoolExprs[0]->getBackendKind(),
-                        "Could not evaluate a store index while walking a "
-                        "lazily lowered array model"};
-      if (SeenIndexBits.insert(StepBits).second)
-        Model.Entries.emplace_back(It->second.Index, It->second.Value);
-      Cur = It->second.Parent;
-      continue;
-    }
-    if (auto It = LazyArrayItes.find(Cur); It != LazyArrayItes.end()) {
-      SMTResult<bool> Cond = getBool(It->second.Cond);
-      if (!Cond)
-        return Cond.error();
-      Cur = Cond.value() ? It->second.TrueArr : It->second.FalseArr;
-      continue;
-    }
-    if (auto It = LazyConstArrayRoots.find(Cur);
-        It != LazyConstArrayRoots.end()) {
-      Model.Base = It->second.Init;
-      return Model;
-    }
-    return SMTError{SMTErrorCode::BackendError,
-                    CachedBoolExprs[0]->getBackendKind(),
-                    "Untracked derivation while walking a lazily lowered "
-                    "array model"};
+  auto Init =
+      walkLazyChain(&*Array,
+                    [&](const LazyArrayStoreStep &Step,
+                        const std::string &Bits) -> SMTExprRef {
+                      if (SeenIndexBits.insert(Bits).second)
+                        Model.Entries.emplace_back(Step.Index, Step.Value);
+                      return {};
+                    });
+  if (!Init)
+    return Init.error();
+  Model.Base = Init.value();
+  return Model;
+}
+
+SMTResult<SMTExprRef>
+SMTSolverImpl::getArrayElementByModelValue(const SMTExprRef &Array,
+                                           const SMTExprRef &Index,
+                                           const char *SortErrorMsg) {
+  // Reject an unsupported element sort before building the select: STP
+  // rejects nested arrays at sort construction, but Yices accepts them, so
+  // without this the Yices path mints a live backend term and only then
+  // aborts.
+  const SMTSortRef &ElementSort = Array->Sort->getElementSort();
+  // isBVSort() is also true for BV-encoded FP, fixed-point and BV rounding
+  // modes, so the typed sorts are tested before the plain bit-vector.
+  fatalErrorIf(!ElementSort->isBoolSort() && !ElementSort->isBVSort() &&
+                   !ElementSort->isFPSort() && !ElementSort->isRMSort(),
+               SortErrorMsg);
+
+  const SMTExprRef &Sel = mkArraySelect(Array, Index);
+
+  if (ElementSort->isBoolSort()) {
+    SMTResult<bool> Result = getBool(Sel);
+    if (!Result)
+      return Result.error();
+    return mkBool(Result.value());
   }
+
+  if (ElementSort->isRMSort()) {
+    SMTResult<RM> Result = getRM(Sel);
+    if (!Result)
+      return Result.error();
+    return mkRM(Result.value(), ElementSort->isBVRMSort() ? FPEncoding::BV
+                                                          : FPEncoding::Native);
+  }
+
+  if (ElementSort->isFXPSort()) {
+    SMTResult<FXPValue> Result = getFXP(Sel);
+    if (!Result)
+      return Result.error();
+    return mkFXPFromRawBV(SMTSolverImpl::mkBVFromBin(Result.value().RawBits),
+                          ElementSort);
+  }
+
+  if (ElementSort->isFPSort()) {
+    SMTResult<std::string> Result = getFPInBin(Sel);
+    if (!Result)
+      return Result.error();
+    return SMTSolverImpl::mkFPFromBin(
+        Result.value(), ElementSort->getFPExponentWidth(),
+        ElementSort->isBVFPSort() ? FPEncoding::BV : FPEncoding::Native);
+  }
+
+  SMTResult<std::string> Result = getBVInBin(Sel);
+  if (!Result)
+    return Result.error();
+  return SMTSolverImpl::mkBVFromBin(Result.value());
 }
 
 SMTResult<ArrayModel> SMTSolverImpl::getArrayValuesImpl(const SMTExprRef &) {
-  return SMTError{SMTErrorCode::UnsupportedOperation,
-                  CachedBoolExprs[0]->getBackendKind(),
-                  "Array model extraction is not supported by this backend"};
+  return unsupportedError(
+      backendKind(), "Array model extraction is not supported by this backend");
 }
 
 SMTExprKind SMTSolverImpl::valueKindForSort(const SMTSortRef &Sort) {
@@ -1927,38 +2163,25 @@ CAMADA_DEFINE_CONST_CTOR(mkReal, (int64_t num, int64_t den), (num, den),
 
 SMTExprRef SMTSolverImpl::mkBVFromDec(const int64_t Int,
                                       const SMTSortRef &Sort) {
+  requireOwned(Sort);
   fatalErrorIf(!Sort->isBVSort(),
                "Bit-vector decimal literal sort must be bit-vector");
-  const bool IsBV = Sort->getSortKind() == SMTSortKind::BV;
-  if (IsBV) {
-    const unsigned Width = Sort->getWidth();
-    if (Int == 0 && Width < CachedSmallBVZeroExprs.size())
-      return CachedSmallBVZeroExprs[Width];
-    if (Int == 1 && Width == 1)
-      return CachedBVOne1Expr;
-
-    if (Int >= -1 && Int <= 1) {
-      auto &Cache = CachedSmallBVExprs[cachedSmallBVExprIndex(Int)];
-      if (Cache.size() <= Width)
-        Cache.resize(Width + 1);
-
-      SMTExprRef &CachedExpr = Cache[Width];
-      if (CachedExpr)
-        return CachedExpr;
-
-      SMTExprRef theExp = mkBVFromDecImpl(Int, Sort);
-      assert(theExp->isBVSort());
-      assert(theExp->getWidth() == Width);
-      noteAckBVConstBits(theExp, int64ToBits(Int, Width));
-      CachedExpr = theExp;
-      return CachedExpr;
-    }
+  const unsigned Width = Sort->getWidth();
+  // Only plain bit-vector -1, 0 and 1 are cached.
+  SMTExprRef *Slot = nullptr;
+  if (Sort->getSortKind() == SMTSortKind::BV && Int >= -1 && Int <= 1 &&
+      Width <= MaxCachedSmallBVWidth) {
+    Slot = &CachedSmallBVExprs[cachedSmallBVExprIndex(Int)][Width];
+    if (*Slot)
+      return *Slot;
   }
 
   SMTExprRef theExp = mkBVFromDecImpl(Int, Sort);
   assert(theExp->isBVSort());
-  assert(theExp->getWidth() == Sort->getWidth());
-  noteAckBVConstBits(theExp, int64ToBits(Int, Sort->getWidth()));
+  assert(theExp->getWidth() == Width);
+  noteAckBVConstBits(theExp, Int);
+  if (Slot)
+    *Slot = theExp;
   return theExp;
 }
 
@@ -1968,6 +2191,7 @@ SMTExprRef SMTSolverImpl::mkBVFromDec(const int64_t Int, unsigned BitWidth) {
 
 SMTExprRef SMTSolverImpl::mkBVFromBin(const std::string &Int,
                                       const SMTSortRef &Sort) {
+  requireOwned(Sort);
   fatalErrorIf(!Sort->isBVSort(),
                "Bit-vector binary literal sort must be bit-vector");
   fatalErrorIf(Int.empty(), "Bit-vector binary literal must be non-empty");
@@ -2006,40 +2230,58 @@ SMTExprRef SMTSolverImpl::mkSymbol(const std::string &Name,
   fatalErrorIf(Name.compare(0, 9, "__CAMADA_") == 0,
                "Symbol names with the reserved __CAMADA_ prefix are not "
                "permitted; rename the symbol");
-  return mkSymbolUnchecked(Name, Sort);
+  auto Named = SymbolExprCache.find(Name);
+  // Empty when a backend threw while the name's first symbol was being made.
+  if (Named == SymbolExprCache.end() || Named->second.empty())
+    return mkSymbolUnchecked(Name, Sort);
+  // Element references survive the rehash the alias's own insert may cause.
+  std::vector<SymbolCacheEntry> &Entries = Named->second;
+  for (const SymbolCacheEntry &Entry : Entries)
+    if (Entry.Sort == Sort.get())
+      return Entry.Exp;
+  // Backends keep one sort per name: STP merges same-named symbols, MathSAT
+  // and SMT-LIB abort on a redeclaration. A name already made with another
+  // sort therefore gets a backend name of its own, in the reserved space so it
+  // cannot meet a user symbol. The first sort keeps the plain name.
+  SMTExprRef theExp = mkSymbolUnchecked(
+      "__CAMADA_alias" + std::to_string(SymbolAliasCounter++) + "_" + Name,
+      Sort);
+  Entries.push_back({Sort.get(), theExp});
+  return theExp;
 }
 
 SMTExprRef SMTSolverImpl::mkSymbolUnchecked(const std::string &Name,
                                             const SMTSortRef &Sort) {
-  SymbolExprCacheKey Key{Sort.get(), Name};
-  auto Cached = SymbolExprCache.find(Key);
-  if (Cached != SymbolExprCache.end())
-    return Cached->second;
+  // Element references survive the rehash a nested symbol (a lowered tuple's
+  // fields) may cause.
+  std::vector<SymbolCacheEntry> &Entries = SymbolExprCache[Name];
+  for (const SymbolCacheEntry &Entry : Entries)
+    if (Entry.Sort == Sort.get())
+      return Entry.Exp;
 
+  SMTExprRef theExp;
   // Route tuple-typed symbols to the Camada-managed lowering on backends
   // without native datatype support.
-  if (Sort->isTupleSort() && !nativeTupleSupport()) {
-    SMTExprRef theExp = mkCamadaTupleSymbol(*this, Name, Sort);
-    SymbolExprCache.emplace(Key, theExp);
-    return theExp;
-  }
-  if (!nativeTupleSupport() && Sort->isArraySort() &&
-      sortContainsTuple(Sort->getElementSort())) {
-    SMTExprRef theExp = mkCamadaTupleArraySymbol(*this, Name, Sort);
-    SymbolExprCache.emplace(Key, theExp);
-    return theExp;
-  }
+  if (Sort->isTupleSort() && !nativeTupleSupport())
+    theExp = mkCamadaTupleSymbol(*this, Name, Sort);
+  else if (lowersTuples(Sort))
+    theExp = mkCamadaTupleArraySymbol(*this, Name, Sort);
   // Ackermann mode: array symbols are roots of the read/congruence
   // encoding, never backend terms.
-  if (arrayMode() == ArrayEncoding::Ackermann && Sort->isArraySort()) {
-    SMTExprRef theExp = mkAckArraySymbol(Name, Sort);
-    SymbolExprCache.emplace(Key, theExp);
-    return theExp;
+  else if (arrayMode() == ArrayEncoding::Ackermann && Sort->isArraySort())
+    theExp = mkAckArraySymbol(Name, Sort);
+  else {
+    theExp = mkSymbolImpl(Name, Sort);
+    assert(theExp->Sort == Sort);
+    // A scope-independent fact about the symbol, so journal it like the
+    // lazy-array axioms and let pop() re-assert it.
+    if (Sort->isBVRMSort()) {
+      SMTExprRef Valid = isValidBVRM(theExp);
+      addConstraint(Valid);
+      LazyConstraintLevels.back().push_back(std::move(Valid));
+    }
   }
-
-  SMTExprRef theExp = mkSymbolImpl(Name, Sort);
-  assert(theExp->Sort == Sort);
-  SymbolExprCache.emplace(Key, theExp);
+  Entries.push_back({Sort.get(), theExp});
   return theExp;
 }
 
@@ -2061,9 +2303,8 @@ SMTExprRef SMTSolverImpl::mkFPFromBin(const std::string &FP, unsigned EWidth,
   if (Cached != FPConstExprCache.end())
     return Cached->second;
 
-  SMTExprRef theExp = usesBVFPEncoding(Sort)
-                          ? SMTSolverImpl::mkFPFromBinImpl(FP, EWidth)
-                          : mkFPFromBinImpl(FP, EWidth);
+  SMTExprRef theExp =
+      CAMADA_FP_DISPATCH(usesBVFPEncoding(Sort), mkFPFromBinImpl, FP, EWidth);
   assert(theExp->isFPSort());
   assert(theExp->getWidth() == FP.length());
   // The bits of a native-FP constant are known here and nowhere else;
@@ -2086,7 +2327,7 @@ CAMADA_DEFINE_CONST_CTOR(mkFP64, (const double Double, FPEncoding Encoding),
 
 SMTExprRef SMTSolverImpl::mkRM(const RM &R, FPEncoding Encoding) {
   SMTExprRef theExp =
-      Encoding == FPEncoding::BV ? SMTSolverImpl::mkRMImpl(R) : mkRMImpl(R);
+      CAMADA_FP_DISPATCH(Encoding == FPEncoding::BV, mkRMImpl, R);
   assert(theExp->isRMSort());
   return theExp;
 }
@@ -2119,34 +2360,45 @@ SMTExprRef SMTSolverImpl::mkArrayConst(const SMTSortRef &IndexSort,
 SMTExprRef SMTSolverImpl::mkArrayConst(const SMTSortRef &IndexSort,
                                        const SMTExprRef &InitValue,
                                        ConstArrayLowering Lowering) {
-  fatalErrorIf(!nativeTupleSupport() && sortContainsTuple(IndexSort),
+  requireOwned(IndexSort);
+  requireOwned(InitValue);
+  fatalErrorIf(lowersTuples(IndexSort),
                "Arrays whose index sort involves a tuple are not supported "
                "on this backend; see issue #17");
-  if (Lowering == ConstArrayLowering::Auto)
-    Lowering = nativeConstArraySupport() ? ConstArrayLowering::Native
-                                         : ConstArrayLowering::Lazy;
-  // In Ackermann mode the lowering choice is moot (see below), so an
-  // explicit Native request is not an error on backends without native
-  // constant arrays.
-  fatalErrorIf(Lowering == ConstArrayLowering::Native &&
-                   !nativeConstArraySupport() &&
-                   arrayMode() != ArrayEncoding::Ackermann,
-               "Native constant arrays are not supported by this backend");
   // Tuple-involving initializers decompose into one constant array per
-  // scalar leaf; the per-leaf calls re-enter this wrapper, so the resolved
-  // lowering (and its lazy machinery) applies per leaf.
-  if (!nativeTupleSupport() && sortContainsTuple(InitValue->Sort))
+  // scalar leaf; the per-leaf calls re-enter this wrapper, so each leaf
+  // resolves its own lowering. Both this and the Ackermann branch come
+  // before nativeConstArrayAccepts, which would read a Camada-owned
+  // initializer as a backend term.
+  if (lowersTuples(InitValue->Sort))
     return mkCamadaTupleArrayConst(*this, IndexSort, InitValue, Lowering);
   // Ackermann mode: the lowering choice is moot — a Const node's selects
   // return the initializer directly, which is exactly what both Native
   // and Lazy promise.
   if (arrayMode() == ArrayEncoding::Ackermann) {
     SMTExprRef theExp = mkAckArrayConst(IndexSort, InitValue);
+    // Only an equality can reason about unobserved indexes, so wait for
+    // one: building a constant array alone then keeps the model.
+    AckConstIndexSorts.insert(&*IndexSort);
+    if (ArrayEqualLinksByIndexSort.count(&*IndexSort))
+      ensureOutsideIndex(IndexSort);
     assert(theExp->isArraySort());
     assert(theExp->Sort->getIndexSort() == IndexSort);
     assert(theExp->Sort->getElementSort() == InitValue->Sort);
     return theExp;
   }
+  const bool NativeOk =
+      nativeConstArraySupport() && nativeConstArrayAccepts(InitValue);
+  if (Lowering == ConstArrayLowering::Auto)
+    Lowering = NativeOk ? ConstArrayLowering::Native : ConstArrayLowering::Lazy;
+  // An explicit Native is not quietly downgraded: the caller asked for the
+  // backend operator, and the lazy lowering is a different term.
+  fatalErrorIf(Lowering == ConstArrayLowering::Native && !NativeOk,
+               nativeConstArraySupport()
+                   ? "This backend's native constant arrays take only a "
+                     "literal initializer; use ConstArrayLowering::Auto or Lazy"
+                   : "Native constant arrays are not supported by this "
+                     "backend");
   SMTExprRef theExp = Lowering == ConstArrayLowering::Native
                           ? mkArrayConstImpl(IndexSort, InitValue)
                           : mkLazyConstArray(IndexSort, InitValue);
@@ -2158,13 +2410,14 @@ SMTExprRef SMTSolverImpl::mkArrayConst(const SMTSortRef &IndexSort,
 
 SMTExprRef SMTSolverImpl::mkBVToIEEEFP(const SMTExprRef &Exp,
                                        const SMTSortRef &To) {
-  requireBVSort(Exp, "Expected bit-vector expression");
-  requireFPSort(To, "Expected floating-point target sort");
+  requireOwned(Exp);
+  requireOwned(To);
+  requireBVSort(Exp);
+  requireFPSort(To);
   fatalErrorIf(Exp->getWidth() != To->getWidth(),
                "Bit-vector and floating-point target widths must match");
-  SMTExprRef theExp = usesBVFPEncoding(To)
-                          ? SMTSolverImpl::mkBVToIEEEFPImpl(Exp, To)
-                          : mkBVToIEEEFPImpl(Exp, To);
+  SMTExprRef theExp =
+      CAMADA_FP_DISPATCH(usesBVFPEncoding(To), mkBVToIEEEFPImpl, Exp, To);
   assert(theExp->isFPSort());
   assert(theExp->getWidth() == Exp->getWidth());
   // Remember the bits this native-FP term was built from, so a later
@@ -2187,21 +2440,35 @@ SMTExprRef SMTSolverImpl::mkIEEEFPToBVViaUF(const SMTExprRef &Exp) {
   // re-asserts it, keeping the application memo valid across scopes.
   if (auto It = IEEEBVAppCache.find(&*Exp); It != IEEEBVAppCache.end())
     return It->second;
-  auto [FnIt, Inserted] = IEEEBVFnCache.try_emplace(&*Exp->Sort);
-  if (Inserted)
-    FnIt->second = mkSymbolUnchecked(
-        "__CAMADA_ieeebv_fn" + std::to_string(IEEEBVFnCache.size() - 1),
+  // Build the function symbol before caching it: mkFunctionSort reports
+  // unsupportedFeature on a backend without UFs, and an entry inserted
+  // first would survive that throw as a null handle for every later call
+  // at this sort. Same reasoning as the application memo below.
+  auto FnIt = IEEEBVFnCache.find(&*Exp->Sort);
+  if (FnIt == IEEEBVFnCache.end()) {
+    SMTExprRef Fn = mkSymbolUnchecked(
+        "__CAMADA_ieeebv_fn" + std::to_string(IEEEBVFnCache.size()),
         mkFunctionSort({Exp->Sort}, mkBVSort(Exp->getWidth())));
+    FnIt = IEEEBVFnCache.emplace(&*Exp->Sort, std::move(Fn)).first;
+  }
   SMTExprRef Bits = mkApply(FnIt->second, {Exp});
-  IEEEBVAppCache.emplace(&*Exp, Bits);
   SMTExprRef Tie = mkEqual(mkBVToIEEEFP(Bits, Exp->Sort), Exp);
+  // Not model-preserving: Bits applies a freshly minted uninterpreted
+  // function, so the current model has no value for it and the backend
+  // discards the model. Claiming otherwise makes the next getter reach a
+  // backend with no model and abort instead of reporting InvalidUsage.
   addConstraint(Tie);
   LazyConstraintLevels.back().push_back(std::move(Tie));
+  // Memoize only once the tie holds: caching first would leave a wholly
+  // unconstrained BV memoized if addConstraint threw, and later calls
+  // would return it from the cache without ever retrying the tie.
+  IEEEBVAppCache.emplace(&*Exp, Bits);
   return Bits;
 }
 
 SMTExprRef SMTSolverImpl::mkIEEEFPToBV(const SMTExprRef &Exp) {
-  requireFPSort(Exp, "Expected floating-point expression");
+  requireOwned(Exp);
+  requireFPSort(Exp);
   // Bit-exact where provenance is known: if this term was built from bits
   // (or an asserted equality ties it to one that was), hand the original
   // bits back instead of asking the backend — fp.to_ieee_bv is
@@ -2211,9 +2478,30 @@ SMTExprRef SMTSolverImpl::mkIEEEFPToBV(const SMTExprRef &Exp) {
   // unconditional bit-exactness must use FPEncoding::BV.
   if (auto It = IEEEBVShadow.find(&*Exp); It != IEEEBVShadow.end())
     return It->second;
-  SMTExprRef theExp = usesBVFPEncoding(Exp)
-                          ? SMTSolverImpl::mkIEEEFPToBVImpl(Exp)
-                          : mkIEEEFPToBVImpl(Exp);
+  SMTExprRef theExp =
+      CAMADA_FP_DISPATCH(usesBVFPEncoding(Exp), mkIEEEFPToBVImpl, Exp);
+  // Native ops (Z3, MathSAT, patched Bitwuzla) pack every NaN as the one
+  // quiet NaN, which hides the other NaN patterns real hardware can produce:
+  // `memcpy(&u, &f, 4); assert(u != 0x7fc00001)` verified for a nondet f.
+  // Give NaN a free pattern: sign and payload free, the payload nonzero. One
+  // pattern per format, as SMT-LIB has one NaN, so equal terms still report
+  // equal bits. BV-encoded FP is its own bits, and the UF emulation
+  // (IEEEBVAppCache) already leaves NaN free; its tie also links Exp to the
+  // bare application in IEEEBVShadow, so wrapping it would make later reads
+  // disagree with this one.
+  if (!usesBVFPEncoding(Exp) && !IEEEBVAppCache.count(&*Exp)) {
+    unsigned E = Exp->Sort->getFPExponentWidth();
+    unsigned M = Exp->Sort->getFPSignificandWidth();
+    std::string Fmt = std::to_string(E) + "_" + std::to_string(M);
+    SMTExprRef Sign =
+        mkSymbolUnchecked("__CAMADA_nan_sign_" + Fmt, mkBVSort(1));
+    SMTExprRef Payload =
+        mkSymbolUnchecked("__CAMADA_nan_payload_" + Fmt, mkBVSort(M));
+    SMTExprRef Nan = mkBVConcat(
+        mkBVConcat(Sign, mkBVNot(mkBVFromDec(0, E))),
+        mkIte(mkEqual(Payload, mkBVFromDec(0, M)), mkBVFromDec(1, M), Payload));
+    theExp = mkIte(mkFPIsNaN(Exp), Nan, theExp);
+  }
   // Exactly a plain BV sort: isBVSort() also answers true for BVFP, and a
   // BVFP-sorted result would leak into caller sort comparisons.
   assert(theExp->Sort->getSortKind() == SMTSortKind::BV);
@@ -2222,36 +2510,66 @@ SMTExprRef SMTSolverImpl::mkIEEEFPToBV(const SMTExprRef &Exp) {
 }
 
 CheckResult SMTSolverImpl::check() {
+  // invalidateUnsatAssumptions() clears LastUnknown too. The sibling
+  // in checkSatAssuming() does not have that luxury: it never calls this
+  // hook, so it clears the reason itself.
   invalidateUnsatAssumptions();
-  LastUnknownReason = UnknownReason::NotApplicable;
-  return finishCheck(checkImpl());
+  return finishCheck(runBackendCheck([this] { return checkImpl(); }));
+}
+
+CheckResult
+SMTSolverImpl::runBackendCheck(const std::function<CheckResult()> &Check) {
+  try {
+    return Check();
+  } catch (const std::exception &E) {
+    noteUnknownReason(UnknownReason::BackendError, E.what());
+    return CheckResult::UNKNOWN;
+  }
 }
 
 CheckResult SMTSolverImpl::finishCheck(CheckResult Result) {
+  // Both check() and checkSatAssuming() settle here, so this is the one
+  // place a model becomes readable. Only SAT qualifies: after UNKNOWN,
+  // Z3 throws, Bitwuzla and Yices abort and MathSAT segfaults on a model
+  // query, so admitting it would reinstate exactly the failures this
+  // guard exists to prevent. cvc5 alone answers, which makes a partial
+  // model after UNKNOWN a per-backend capability rather than a default.
+  ModelAvailable = Result == CheckResult::SAT;
+  dropPerModelCaches();
+  // Every check installs a new model, so index bits cached against the old
+  // one must go. Clearing only in invalidateUnsatAssumptions is not enough:
+  // checkSatAssuming does not call it, and the backends that implement
+  // checkSatAssumingImpl natively never push/pop either, so a second
+  // assumption-based check would resolve this model's indexes with the
+  // previous model's values and silently merge or drop array entries.
   if (Result != CheckResult::UNKNOWN) {
-    LastUnknownReason = UnknownReason::NotApplicable;
+    LastUnknown = {};
     return Result;
   }
   // A backend that recognised the cause already recorded it. Otherwise
   // attribute the UNKNOWN to the limit Camada set, if there was one:
   // several backends report a deadline stop as a bare "unknown".
-  if (LastUnknownReason == UnknownReason::NotApplicable)
-    LastUnknownReason =
+  if (LastUnknown.Reason == UnknownReason::NotApplicable)
+    LastUnknown.Reason =
         TimeoutMs ? UnknownReason::Timeout : UnknownReason::Incomplete;
   return Result;
 }
 
 CheckResult
 SMTSolverImpl::checkSatAssuming(const std::vector<SMTExprRef> &Assumptions) {
-  for (const SMTExprRef &Assumption : Assumptions)
-    requireBoolSort(Assumption, "Expected boolean assumption");
+  for (const SMTExprRef &Assumption : Assumptions) {
+    requireOwned(Assumption);
+    requireBoolSort(Assumption);
+  }
   // checkSatAssumingImpl may route through the public
   // addConstraint/push/pop (the default fallback and the activation-literal
   // lowerings do), all of which invalidate the unsat-assumption state, so
   // record it only after the check completes.
-  LastUnknownReason = UnknownReason::NotApplicable;
-  const CheckResult Result = finishCheck(
-      Assumptions.empty() ? checkImpl() : checkSatAssumingImpl(Assumptions));
+  LastUnknown = {};
+  const CheckResult Result = finishCheck(runBackendCheck([&] {
+    return Assumptions.empty() ? checkImpl()
+                               : checkSatAssumingImpl(Assumptions);
+  }));
   UnsatAssumptionsValid = Result == CheckResult::UNSAT;
   LastAssumptions =
       UnsatAssumptionsValid ? Assumptions : std::vector<SMTExprRef>{};
@@ -2260,18 +2578,53 @@ SMTSolverImpl::checkSatAssuming(const std::vector<SMTExprRef> &Assumptions) {
 
 CheckResult SMTSolverImpl::checkSatAssumingImpl(
     const std::vector<SMTExprRef> &Assumptions) {
+  // RAII: addConstraint or checkImpl can throw (a backend exception, or a
+  // fatalError in a sort check). Without the guard the scope stays open and
+  // the assumptions remain asserted as hard constraints, so every later
+  // check answers against them and the caller's next pop unwinds the wrong
+  // scope.
   push();
+  struct ScopeGuard {
+    SMTSolverImpl &S;
+    // Set once checkImpl() has answered; NotApplicable until then, so an
+    // exception before that point restores nothing.
+    UnknownInfo UnknownToRestore;
+    // A destructor is implicitly noexcept, and pop() can throw: it calls
+    // popImpl() and then re-asserts the journaled lazy constraints, exactly
+    // when the backend context may already be in an error state. Swallow
+    // that only while an earlier exception is unwinding, where letting it
+    // escape would call std::terminate and turn a recoverable backend
+    // error into a killed process. On the normal path there is no such
+    // risk, and a silent failure there would hand back an ordinary-looking
+    // verdict from a solver whose scope stack no longer matches -- with
+    // the journaled axioms already moved out and lost.
+    ~ScopeGuard() noexcept(false) {
+      if (std::uncaught_exceptions() > 0) {
+        try {
+          S.pop();
+        } catch (...) {
+        }
+      } else {
+        S.pop();
+      }
+      S.LastUnknown = UnknownToRestore;
+    }
+  } Guard{*this, {}};
   for (const SMTExprRef &Assumption : Assumptions)
     addConstraint(Assumption);
   const CheckResult Result = checkImpl();
-  pop();
+  // The backend records its unknown reason inside checkImpl(), but the
+  // guard's pop() clears it through invalidateUnsatAssumptions and runs
+  // before finishCheck() can read it. Have the guard carry it across the
+  // teardown, or a precise BackendError is downgraded to the coarse
+  // Timeout/Incomplete that finishCheck re-derives.
+  Guard.UnknownToRestore = LastUnknown;
   return Result;
 }
 
 SMTResult<std::vector<SMTExprRef>> SMTSolverImpl::getUnsatAssumptions() {
   if (!UnsatAssumptionsValid)
-    return SMTError{SMTErrorCode::InvalidUsage,
-                    CachedBoolExprs[0]->getBackendKind(),
+    return SMTError{SMTErrorCode::InvalidUsage, backendKind(),
                     "getUnsatAssumptions is only valid right after a "
                     "checkSatAssuming call that returned UNSAT, before the "
                     "solver state is mutated or checked again"};
@@ -2283,24 +2636,21 @@ SMTResult<std::vector<SMTExprRef>> SMTSolverImpl::getUnsatAssumptions() {
   // Normalize across backends: a duplicated assumption must not yield a
   // duplicated core entry (activation-literal lowerings mint one literal
   // per position, so their raw cores can repeat an expression).
+  auto &RawCore = Core.value();
   std::vector<SMTExprRef> Deduped;
-  for (SMTExprRef &Assumption : Core.value()) {
-    bool Seen = false;
-    for (const SMTExprRef &Kept : Deduped)
-      if (&*Kept == &*Assumption) {
-        Seen = true;
-        break;
-      }
-    if (!Seen)
+  Deduped.reserve(RawCore.size());
+  std::unordered_set<const SMTExpr *> Seen;
+  Seen.reserve(RawCore.size());
+  for (SMTExprRef &Assumption : RawCore) {
+    if (Seen.insert(&*Assumption).second)
       Deduped.push_back(std::move(Assumption));
   }
   return Deduped;
 }
 
 SMTResult<std::vector<SMTExprRef>> SMTSolverImpl::getUnsatAssumptionsImpl() {
-  return SMTError{SMTErrorCode::UnsupportedOperation,
-                  CachedBoolExprs[0]->getBackendKind(),
-                  "Unsat assumptions are not supported by this backend"};
+  return unsupportedError(
+      backendKind(), "Unsat assumptions are not supported by this backend");
 }
 
 // One hook per feature, so the enum and the hooks stay in step: a new
@@ -2328,6 +2678,8 @@ bool SMTSolverImpl::supports(SolverFeature Feature) const {
     return timeoutSupport();
   case SolverFeature::ArrayModels:
     return arrayModelSupport();
+  case SolverFeature::Renew:
+    return renewSupport();
   }
   fatalError("Unhandled SolverFeature in supports()");
 }
@@ -2342,6 +2694,10 @@ bool SMTSolverImpl::setTimeoutImpl(uint64_t) { return false; }
 
 void SMTSolverImpl::reset() {
   invalidateGeneratedObjects();
+  // reasonUnknown() is documented to report NotApplicable at any time
+  // other than right after an UNKNOWN check; a reset discards the query
+  // the reason belonged to.
+  LastUnknown = {};
   resetImpl();
   initializeCommonSingletons();
   // resetImpl() may recreate the backend context, dropping any limit
@@ -2351,24 +2707,56 @@ void SMTSolverImpl::reset() {
     setTimeoutImpl(TimeoutMs);
 }
 
+void SMTSolverImpl::renew() {
+  if (!renewSupport())
+    unsupportedFeature("renew");
+  invalidateUnsatAssumptions();
+  renewImpl();
+  if (TimeoutMs)
+    setTimeoutImpl(TimeoutMs);
+  // The new instance is at scope 0, so every journaled fact, from any open
+  // scope, now belongs to the root. They are definitional, so that is sound.
+  std::vector<SMTExprRef> Facts;
+  for (auto &Level : LazyConstraintLevels)
+    Facts.insert(Facts.end(), std::make_move_iterator(Level.begin()),
+                 std::make_move_iterator(Level.end()));
+  LazyConstraintLevels.assign(1, std::move(Facts));
+  // Links the loop below commits are asserted by it, so only the earlier
+  // ones need asserting after it.
+  const size_t Links = ShadowLinkFacts.size();
+  // addConstraint, as pop() uses, so a fact that now reaches scope 0 can
+  // commit its pending shadow the same way.
+  for (const SMTExprRef &Fact : LazyConstraintLevels.front())
+    addConstraint(Fact);
+  for (size_t I = 0; I < Links; ++I)
+    addConstraint(ShadowLinkFacts[I]);
+}
+
 void SMTSolverImpl::push(unsigned nscopes) {
   invalidateUnsatAssumptions();
   LazyConstraintLevels.resize(LazyConstraintLevels.size() + nscopes);
-  ShadowScopeLevels.resize(ShadowScopeLevels.size() + nscopes);
   pushImpl(nscopes);
 }
 
 void SMTSolverImpl::pop(unsigned nscopes) {
   // LazyConstraintLevels always holds the root scope plus one entry per
   // push, so its size minus one is the number of scopes that can be
-  // popped. Reject an over-pop here: the journal loops below stop at the
+  // popped. Reject an over-pop here: the journal loop below stops at the
   // root either way, but popImpl() would still be handed the unclamped
   // count and take the backend below its own root -- Z3 throws
   // "index out of bounds" and the process dies -- leaving the common and
   // backend scope states permanently out of step.
   fatalErrorIf(nscopes > LazyConstraintLevels.size() - 1,
                "Cannot pop more scopes than were pushed");
+  // Invalidate first: a popImpl() that throws still leaves the backend's
+  // model gone, so the flags must already say so or the next getter walks
+  // into a model-less backend. This is cheap and cannot itself throw.
   invalidateUnsatAssumptions();
+  // Then pop the backend, still ahead of the journal work below. That work
+  // moves the axioms out of LazyConstraintLevels, so a throw after it
+  // would lose them for good while leaving the backend a scope deeper than
+  // the common layer believes.
+  popImpl(nscopes);
   // Lazy default axioms and extensionality lemmas asserted inside the
   // popped scopes are scope-independent facts about expressions that
   // outlive the pop, so re-assert them at the outer level instead of
@@ -2380,15 +2768,9 @@ void SMTSolverImpl::pop(unsigned nscopes) {
                     std::make_move_iterator(Level.end()));
     LazyConstraintLevels.pop_back();
   }
-  // Assert-derived bit-pattern shadows die with their scope: the tying
-  // equality is retracted by the pop, and keeping the bits without it
-  // would let mkIEEEFPToBV claim facts no longer asserted.
-  for (unsigned I = 0; I < nscopes && ShadowScopeLevels.size() > 1; ++I) {
-    for (const SMTExpr *Key : ShadowScopeLevels.back())
-      IEEEBVShadow.erase(Key);
-    ShadowScopeLevels.pop_back();
-  }
-  popImpl(nscopes);
+  // Not model-preserving, despite re-asserting axioms that were: popImpl
+  // above already discarded the backend's model, so there is nothing left
+  // to preserve and invalidateUnsatAssumptions has already said so.
   for (SMTExprRef &Constraint : Reassert) {
     addConstraint(Constraint);
     LazyConstraintLevels.back().push_back(std::move(Constraint));
@@ -2401,7 +2783,23 @@ void SMTSolverImpl::dump(std::string &Out) { return dumpImpl(Out); }
 
 CAMADA_DEFINE_DUMP_TO_STDERR(dumpModel)
 
-void SMTSolverImpl::dumpModel(std::string &Out) { return dumpModelImpl(Out); }
+void SMTSolverImpl::dumpModel(std::string &Out) {
+  // dumpModel reads the model like the getters do, so it needs their guard:
+  // without one, Z3 throws an uncaught exception and STP emits fabricated
+  // text. The getters report an SMTError; this returns void, so the
+  // equivalent is to write nothing.
+  if (!ModelAvailable) {
+    Out.clear();
+    return;
+  }
+  dumpModelImpl(Out);
+  // Make the "empty means no model" signal usable. A backend with nothing
+  // to report still emits its own framing -- Z3 and Yices a bare newline,
+  // STP its COUNTEREXAMPLE banner -- so without this a caller branching on
+  // emptiness could never see the no-model case on those three.
+  if (Out.find_first_not_of(" \t\n\r") == std::string::npos)
+    Out.clear();
+}
 
 CAMADA_DEFINE_UNSUPPORTED_IMPL(SMTSortRef, mkTupleSortImpl, "Tuples",
                                const std::vector<SMTSortRef> &)
@@ -2437,9 +2835,9 @@ SMTExprRef SMTSolverImpl::mkBVAddOverflowImpl(const SMTExprRef &LHS,
   } else {
     // Unsigned addition overflows iff the (Width+1)-bit sum carries out.
     SMTExprRef Sum = mkBVAdd(mkBVZeroExt(LHS, 1), mkBVZeroExt(RHS, 1));
-    theExp = mkEqual(mkBVExtract(Width, Width, Sum), getBVOne1Expr());
+    theExp = mkEqual(mkBVExtract(Width, Width, Sum), cachedSmallBVExpr(1, 1));
   }
-  return rewrapExprImpl(*theExp, theExp->Sort, SMTExprKind::BVAddOverflow);
+  return rewrapAs(theExp, SMTExprKind::BVAddOverflow);
 }
 
 SMTExprRef SMTSolverImpl::mkBVSubOverflowImpl(const SMTExprRef &LHS,
@@ -2460,7 +2858,7 @@ SMTExprRef SMTSolverImpl::mkBVSubOverflowImpl(const SMTExprRef &LHS,
     // Unsigned subtraction overflows (borrows) iff LHS < RHS.
     theExp = mkBVUlt(LHS, RHS);
   }
-  return rewrapExprImpl(*theExp, theExp->Sort, SMTExprKind::BVSubOverflow);
+  return rewrapAs(theExp, SMTExprKind::BVSubOverflow);
 }
 
 SMTExprRef SMTSolverImpl::mkBVMulOverflowImpl(const SMTExprRef &LHS,
@@ -2482,7 +2880,7 @@ SMTExprRef SMTSolverImpl::mkBVMulOverflowImpl(const SMTExprRef &LHS,
     SMTExprRef Top = mkBVExtract(2 * Width - 1, Width, Prod);
     theExp = mkNot(mkEqual(Top, mkBVFromDec(0, Width)));
   }
-  return rewrapExprImpl(*theExp, theExp->Sort, SMTExprKind::BVMulOverflow);
+  return rewrapAs(theExp, SMTExprKind::BVMulOverflow);
 }
 
 SMTExprRef SMTSolverImpl::mkBVSDivOverflowImpl(const SMTExprRef &LHS,
@@ -2492,7 +2890,7 @@ SMTExprRef SMTSolverImpl::mkBVSDivOverflowImpl(const SMTExprRef &LHS,
   SMTExprRef Min = mkBVFromBin("1" + std::string(Width - 1, '0'), Width);
   SMTExprRef NegOne = mkBVFromDec(-1, Width);
   SMTExprRef theExp = mkAnd(mkEqual(LHS, Min), mkEqual(RHS, NegOne));
-  return rewrapExprImpl(*theExp, theExp->Sort, SMTExprKind::BVSDivOverflow);
+  return rewrapAs(theExp, SMTExprKind::BVSDivOverflow);
 }
 
 SMTExprRef SMTSolverImpl::mkBVNegOverflowImpl(const SMTExprRef &Exp) {
@@ -2500,14 +2898,27 @@ SMTExprRef SMTSolverImpl::mkBVNegOverflowImpl(const SMTExprRef &Exp) {
   const unsigned Width = Exp->getWidth();
   SMTExprRef Min = mkBVFromBin("1" + std::string(Width - 1, '0'), Width);
   SMTExprRef theExp = mkEqual(Exp, Min);
-  return rewrapExprImpl(*theExp, theExp->Sort, SMTExprKind::BVNegOverflow);
+  return rewrapAs(theExp, SMTExprKind::BVNegOverflow);
+}
+
+SMTExprRef SMTSolverImpl::mkBVShlOverflowImpl(const SMTExprRef &LHS,
+                                              const SMTExprRef &RHS,
+                                              bool IsSigned) {
+  // LHS * 2^RHS is representable iff shifting the wrapped result back down
+  // recovers LHS (arithmetically for signed, logically for unsigned). An
+  // amount of at least the width makes bvshl give zero, which only matches
+  // LHS == 0, so that case needs no special arm.
+  SMTExprRef Shifted = mkBVShl(LHS, RHS);
+  SMTExprRef Back = IsSigned ? mkBVAshr(Shifted, RHS) : mkBVLshr(Shifted, RHS);
+  SMTExprRef theExp = mkNot(mkEqual(Back, LHS));
+  return rewrapAs(theExp, SMTExprKind::BVShlOverflow);
 }
 
 SMTExprRef SMTSolverImpl::mkXorImpl(const SMTExprRef &LHS,
                                     const SMTExprRef &RHS) {
   SMTExprRef theExp =
       mkAndImpl(mkOrImpl(LHS, RHS), mkNotImpl(mkAndImpl(LHS, RHS)));
-  return rewrapExprImpl(*theExp, theExp->Sort, SMTExprKind::Xor);
+  return rewrapAs(theExp, SMTExprKind::Xor);
 }
 
 CAMADA_DEFINE_UNSUPPORTED_IMPL(SMTExprRef, mkArithNegImpl, "Arithmetic",
@@ -2531,7 +2942,7 @@ CAMADA_DEFINE_UNSUPPORTED_IMPL(SMTExprRef, mkArithModImpl, "Integer arithmetic",
 SMTExprRef SMTSolverImpl::mkArithShlImpl(const SMTExprRef &Exp,
                                          unsigned Amount) {
   SMTExprRef TheExp = mkArithMulImpl(Exp, mkInt(power2Dec(Amount)));
-  return rewrapExprImpl(*TheExp, TheExp->Sort, SMTExprKind::ArithShl);
+  return rewrapAs(TheExp, SMTExprKind::ArithShl);
 }
 
 CAMADA_DEFINE_UNSUPPORTED_IMPL(SMTExprRef, mkArithShlImpl, "Integer arithmetic",
@@ -2567,17 +2978,18 @@ SMTExprRef SMTSolverImpl::mkBV2IntImpl(const SMTExprRef &Exp, bool IsSigned) {
   SMTExprRef BitSet = mkBVFromDec(1, 1);
   SMTExprRef Zero = mkInt(0);
   SMTExprRef Sum = Zero;
+  std::string Power = "1";
   for (unsigned I = 0; I < Width; ++I) {
     SMTExprRef Bit = mkBVExtract(I, I, Exp);
-    Sum =
-        mkArithAdd(Sum, mkIte(mkEqual(Bit, BitSet), mkInt(power2Dec(I)), Zero));
+    Sum = mkArithAdd(Sum, mkIte(mkEqual(Bit, BitSet), mkInt(Power), Zero));
+    mulDecimal(Power, 2);
   }
   if (IsSigned) {
+    // Power is now 2^Width.
     SMTExprRef Sign = mkBVExtract(Width - 1, Width - 1, Exp);
-    Sum = mkArithSub(
-        Sum, mkIte(mkEqual(Sign, BitSet), mkInt(power2Dec(Width)), Zero));
+    Sum = mkArithSub(Sum, mkIte(mkEqual(Sign, BitSet), mkInt(Power), Zero));
   }
-  return rewrapExprImpl(*Sum, Sum->Sort, SMTExprKind::BV2Int);
+  return rewrapAs(Sum, SMTExprKind::BV2Int);
 }
 
 SMTExprRef SMTSolverImpl::mkInt2BVImpl(const SMTExprRef &Exp, unsigned Width) {
@@ -2585,39 +2997,42 @@ SMTExprRef SMTSolverImpl::mkInt2BVImpl(const SMTExprRef &Exp, unsigned Width) {
   // bit-vector value tied to an integer can only be introduced through a
   // fresh symbol constrained via the inverse direction (the mkIEEEFPToBV
   // precedent). Euclidean mod puts the wrap in [0, 2^Width) for negative
-  // integers too. The constraint is asserted at the current push level
-  // and unwound by (pop) — unlike mkIEEEFPToBV's tie, which is journalled
-  // into LazyConstraintLevels and re-asserted afterwards.
+  // integers too. The tie is definitional and Fresh outlives any pop, so it
+  // is journaled in LazyConstraintLevels, which pop() re-asserts at the
+  // outer level, like mkIEEEFPToBV's tie.
   SMTExprRef Fresh = mkSymbolUnchecked(
       "__CAMADA_int2bv_" + std::to_string(NextInt2BVId++), mkBVSort(Width));
   SMTExprRef Wrapped = mkArithMod(Exp, mkInt(power2Dec(Width)));
-  addConstraint(mkEqual(mkBV2IntImpl(Fresh, /*IsSigned=*/false), Wrapped));
-  return rewrapExprImpl(*Fresh, Fresh->Sort, SMTExprKind::Int2BV);
+  SMTExprRef Tie = mkEqual(mkBV2IntImpl(Fresh, /*IsSigned=*/false), Wrapped);
+  // Not model-preserving: Fresh is minted just above, so the current model
+  // has no value for it and the backend discards the model here.
+  addConstraint(Tie);
+  LazyConstraintLevels.back().push_back(std::move(Tie));
+  return rewrapAs(Fresh, SMTExprKind::Int2BV);
 }
 
 SMTExprRef SMTSolverImpl::mkBVRedOrImpl(const SMTExprRef &Exp) {
   // bvredor = bvnot(bvcomp(x,0)) ? bv1 : bv0;
   SMTExprRef comp = mkEqualImpl(Exp, mkBVFromDec(0, Exp->getWidth()));
-  SMTExprRef theExp =
-      mkIteImpl(mkNotImpl(comp), CachedBVOne1Expr, CachedSmallBVZeroExprs[1]);
-  return rewrapExprImpl(*theExp, theExp->Sort, SMTExprKind::BVRedOr);
+  SMTExprRef theExp = mkIteImpl(mkNotImpl(comp), cachedSmallBVExpr(1, 1),
+                                cachedSmallBVExpr(0, 1));
+  return rewrapAs(theExp, SMTExprKind::BVRedOr);
 }
 
 SMTExprRef SMTSolverImpl::mkBVRedAndImpl(const SMTExprRef &Exp) {
   // bvredand = bvcomp(x,-1) ? bv1 : bv0;
   SMTExprRef comp = mkEqualImpl(Exp, mkBVFromDec(-1, Exp->getWidth()));
   SMTExprRef theExp =
-      mkIteImpl(comp, CachedBVOne1Expr, CachedSmallBVZeroExprs[1]);
-  return rewrapExprImpl(*theExp, theExp->Sort, SMTExprKind::BVRedAnd);
+      mkIteImpl(comp, cachedSmallBVExpr(1, 1), cachedSmallBVExpr(0, 1));
+  return rewrapAs(theExp, SMTExprKind::BVRedAnd);
 }
 
-// Reversed operands: (a > b) iff (b < a).
-CAMADA_DEFINE_DERIVED_BINARY_IMPL(mkFPGtImpl,
-                                  SMTSolverImpl::mkFPLtImpl(RHS, LHS), FPGt)
+// Reversed operands: (a > b) iff (b < a). The public mkFPLt dispatches on
+// the encoding, so a backend's native fp.lt serves native operands.
+CAMADA_DEFINE_DERIVED_BINARY_IMPL(mkFPGtImpl, mkFPLt(RHS, LHS), FPGt)
 
-// Reversed operands: (a > b) iff (b < a).
-CAMADA_DEFINE_DERIVED_BINARY_IMPL(mkFPGeImpl,
-                                  SMTSolverImpl::mkFPLeImpl(RHS, LHS), FPGe)
+// Reversed operands: (a >= b) iff (b <= a).
+CAMADA_DEFINE_DERIVED_BINARY_IMPL(mkFPGeImpl, mkFPLe(RHS, LHS), FPGe)
 
 CAMADA_DEFINE_UNSUPPORTED_IMPL(SMTExprRef, mkTupleImpl, "Tuples",
                                const std::vector<SMTExprRef> &)
@@ -2626,8 +3041,9 @@ CAMADA_DEFINE_UNSUPPORTED_IMPL(SMTExprRef, mkTupleSelectImpl, "Tuples",
                                const SMTExprRef &, unsigned)
 
 SMTResult<std::string> SMTSolverImpl::getIntImpl(const SMTExprRef &Exp) {
-  return SMTError{SMTErrorCode::UnsupportedOperation, Exp->getBackendKind(),
-                  "Integer arithmetic is not supported by this backend"};
+  return unsupportedError(
+      Exp->getBackendKind(),
+      "Integer arithmetic is not supported by this backend");
 }
 
 CAMADA_DEFINE_UNSUPPORTED_IMPL(SMTExprRef, mkIntImpl, "Integer arithmetic",
@@ -2645,16 +3061,15 @@ CAMADA_DEFINE_UNSUPPORTED_IMPL(SMTExprRef, mkRealImpl, "Real arithmetic",
 CAMADA_DEFINE_UNSUPPORTED_IMPL(SMTExprRef, mkRealImpl, "Real arithmetic",
                                int64_t, int64_t)
 
-CAMADA_DEFINE_DUMP_TO_STDERR(dumpImpl)
-
 void SMTSolverImpl::dumpImpl(std::string &Out) {
   Out = "SMTSolver dump not implemented.\n";
 }
 
-CAMADA_DEFINE_DUMP_TO_STDERR(dumpModelImpl)
-
 void SMTSolverImpl::dumpModelImpl(std::string &Out) {
-  Out = "SMTSolver model dump not implemented.\n";
+  // Every in-tree backend overrides this. An empty dump is the contract's
+  // "no model", so a backend without one says nothing rather than emitting
+  // prose a caller would mistake for model text.
+  Out.clear();
 }
 
 } // namespace camada

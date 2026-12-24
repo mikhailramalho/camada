@@ -47,8 +47,8 @@ public:
   SMTBackendKind getBackendKind() const override { return BackendKindValue; }
 
   unsigned getWidthFromSolver() const override;
-  void dump() const override { return SMTSort::dump(); }
   void dump(std::string &Out) const override;
+  using SMTSort::dump;
 };
 
 class BitwExpr : public SolverExpr<BitwuzlaContextRef, BitwuzlaTerm> {
@@ -60,8 +60,8 @@ public:
   SMTBackendKind getBackendKind() const override { return BackendKindValue; }
 
   bool equal_to(SMTExpr const &Other) const override;
-  void dump() const override;
   void dump(std::string &Out) const override;
+  using SMTExpr::dump;
 };
 
 class BitwuzlaSolver : public SMTSolverImpl {
@@ -76,6 +76,17 @@ protected:
 
   void initializeContext();
   void destroyContext();
+  /// Creates the Bitwuzla instance over TermManager and Options.
+  void newInstance();
+
+  /// Called by initializeContext() on every new context (renew() keeps the
+  /// options it set and does not call it again), after the options
+  /// Camada needs are set and before the Bitwuzla instance exists, which is
+  /// the only point it accepts options. Override it to set more through
+  /// bitwuzla_set_option. A subclass is not constructed yet while the base
+  /// constructor builds the first context, so it has to call reset() from its
+  /// own constructor to have the override applied.
+  virtual void configureOptions(BitwuzlaOptions *) {}
 
   // Arm CheckDeadline from TimeoutMs; both check paths call it before
   // querying the solver.
@@ -239,16 +250,13 @@ protected:
   SMTExprRef mkSymbolImpl(const std::string &Name,
                           const SMTSortRef &Sort) override;
 
-  // Bitwuzla 0.9.x answers UNKNOWN (with an "Equality over constant
-  // arrays not fully supported yet" warning) for any formula that
-  // equates a constant array with another array — including the common
-  // `symbol = ((as const ...) v)` pattern — so the common layer lowers
-  // constant arrays lazily instead (nativeConstArraySupport() below) and
-  // this override is unreachable.
+  // Native constant arrays, which Bitwuzla reasons about in full since 0.10.
   SMTExprRef mkArrayConstImpl(const SMTSortRef &IndexSort,
                               const SMTExprRef &InitValue) override;
 
-  bool nativeConstArraySupport() const override { return false; }
+  bool nativeConstArraySupport() const override { return true; }
+  bool renewSupport() const override { return true; }
+  void renewImpl() override;
   SMTExprRef mkBVToIEEEFPImpl(const SMTExprRef &Exp,
                               const SMTSortRef &To) override;
   SMTExprRef mkIEEEFPToBVImpl(const SMTExprRef &Exp) override;
@@ -267,6 +275,7 @@ protected:
   void popImpl(unsigned nscopes) override;
 
   std::string getSolverNameAndVersion() const override;
+  SolverKind getSolverKind() const override { return SolverKind::Bitwuzla; }
   void dumpImpl(std::string &Out) override;
   void dumpModelImpl(std::string &Out) override;
 

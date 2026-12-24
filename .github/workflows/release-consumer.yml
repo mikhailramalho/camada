@@ -4,7 +4,11 @@ name: Release Consumer
 # (scripts/release-consumer) against the staged `./release` directory.
 # Exercises the install path the official release tarballs use, so changes
 # to install rules, exported include paths, or camadaTargets.cmake stop
-# breaking downstream builds silently.
+# breaking downstream builds silently. The subproject job builds Camada inside
+# a consumer with add_subdirectory instead (scripts/subproject-consumer), which
+# catches paths that only hold when Camada is the top-level project, and runs
+# the regression suite against the in-tree target. Homebrew's Z3 is new enough,
+# so no solver is built from source there.
 on:
   push:
     branches:
@@ -16,20 +20,16 @@ on:
 
 jobs:
   linux:
-    name: Linux release consumer
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+    name: Linux release consumer (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
     steps:
     - uses: actions/checkout@v4
     - name: Install Dependencies
-      run: sudo apt-get update && sudo apt-get install -y cmake linux-libc-dev ninja-build gperf doxygen pkg-config libgmp-dev libmpfr-dev python3
-
-    - name: Cache release deps
-      uses: actions/cache@v4
-      with:
-        path: |
-          .build-release/deps
-          .build-release/_deps
-        key: ${{ runner.os }}-release-deps-v2
+      run: sudo apt-get update && sudo apt-get install -y cmake linux-libc-dev meson ninja-build gperf doxygen pkg-config libgmp-dev libmpfr-dev python3
 
     - name: Generate release
       run: python3 ./scripts/release.py
@@ -41,21 +41,13 @@ jobs:
       run: cmake --build scripts/release-consumer/build
 
     - name: Run consumer
-      run: ctest --test-dir scripts/release-consumer/build --output-on-failure
+      run: ctest --test-dir scripts/release-consumer/build --parallel 4 --output-on-failure
 
   windows:
     name: Windows release consumer
     runs-on: windows-latest
     steps:
     - uses: actions/checkout@v4
-
-    - name: Cache release deps
-      uses: actions/cache@v4
-      with:
-        path: |
-          .build-release/deps
-          .build-release/_deps
-        key: ${{ runner.os }}-release-deps-v2
 
     - name: Generate release
       shell: pwsh
@@ -71,7 +63,7 @@ jobs:
 
     - name: Run consumer
       shell: pwsh
-      run: ctest --test-dir scripts/release-consumer/build -C Release --output-on-failure
+      run: ctest --test-dir scripts/release-consumer/build -C Release --parallel 4 --output-on-failure
 
   macos:
     name: macOS release consumer
@@ -81,21 +73,13 @@ jobs:
     - name: Install Dependencies
       # mpfr is needed because Bitwuzla's FP backend calls mpfr_* directly
       # and scripts/release.py adds -lmpfr to the install's link interface.
-      run: brew install gmp mpfr cmake ninja automake boost zlib bison flex doxygen libtool pkg-config gettext texinfo python3
+      run: brew install gmp mpfr cmake meson ninja automake boost zlib bison flex doxygen libtool pkg-config gettext texinfo python3
 
     - name: Configure Homebrew Environment
       run: |
         echo "CPPFLAGS=-I$(brew --prefix gmp)/include" >> $GITHUB_ENV
         echo "LDFLAGS=-L$(brew --prefix gmp)/lib" >> $GITHUB_ENV
         echo "PKG_CONFIG_PATH=$(brew --prefix gmp)/lib/pkgconfig:$(brew --prefix zlib)/lib/pkgconfig" >> $GITHUB_ENV
-
-    - name: Cache release deps
-      uses: actions/cache@v4
-      with:
-        path: |
-          .build-release/deps
-          .build-release/_deps
-        key: ${{ runner.os }}-release-deps-v2
 
     - name: Generate release
       run: python3 ./scripts/release.py
@@ -109,4 +93,29 @@ jobs:
       run: cmake --build scripts/release-consumer/build
 
     - name: Run consumer
-      run: ctest --test-dir scripts/release-consumer/build --output-on-failure
+      run: ctest --test-dir scripts/release-consumer/build --parallel 4 --output-on-failure
+
+  subproject:
+    name: macOS subproject consumer
+    runs-on: macos-15
+    steps:
+    - uses: actions/checkout@v4
+    - name: Install Dependencies
+      run: brew install catch2 cmake ninja z3
+
+    - name: Configure consumer
+      run: >
+        cmake -S scripts/subproject-consumer -B scripts/subproject-consumer/build -GNinja
+        -DCAMADA_ENABLE_REGRESSION=ON
+        -DCAMADA_DOWNLOAD_DEPENDENCIES=OFF
+        -DCAMADA_SOLVER_Z3_ENABLE=ON
+        -DCAMADA_SOLVER_BITWUZLA_ENABLE=OFF -DCAMADA_SOLVER_CVC5_ENABLE=OFF
+        -DCAMADA_SOLVER_MATHSAT_ENABLE=OFF -DCAMADA_SOLVER_STP_ENABLE=OFF
+        -DCAMADA_SOLVER_YICES_ENABLE=OFF
+        -DENABLE_WERROR=ON
+
+    - name: Build consumer
+      run: cmake --build scripts/subproject-consumer/build
+
+    - name: Run consumer
+      run: ctest --test-dir scripts/subproject-consumer/build --parallel 4 --output-on-failure
