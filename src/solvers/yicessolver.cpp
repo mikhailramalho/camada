@@ -890,6 +890,8 @@ SMTResult<ArrayModel> YicesSolver::getArrayValuesImpl(const SMTExprRef &Array) {
       return makeExprRef<YicesExpr>(SMTExprKind::BoolConst, Context, Sort,
                                     B ? yices_true() : yices_false());
     }
+    if (!Sort->isBVSort())
+      return {};
     std::vector<int32_t> Bits(Sort->getWidth());
     if (Bits.empty() || yices_val_get_bv(Model, &Value, Bits.data()) != 0)
       return {};
