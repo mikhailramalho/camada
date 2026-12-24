@@ -8,6 +8,9 @@ on:
       - opened
       - synchronize
       - reopened
+      # Only joins the concurrency group, cancelling runs once the pull
+      # request is merged or closed; the job skips it.
+      - closed
 
 
 # A new push to a pull request cancels its older run; pushes to master each get
@@ -24,6 +27,7 @@ permissions:
 
 jobs:
   benchmark-pr:
+    if: github.event.action != 'closed'
     runs-on: ubuntu-latest
 
     steps:

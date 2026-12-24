@@ -1,6 +1,11 @@
 name: Camada Code Style
 
-on: [push, pull_request]
+on:
+  push:
+  pull_request:
+    # closed only joins the concurrency group below, cancelling the pull
+    # request's runs once it is merged or closed; the job skips it.
+    types: [opened, synchronize, reopened, closed]
 
 # A new push to a pull request cancels its older run; pushes to master each get
 # their own group, so they always finish and save their caches.
@@ -12,6 +17,7 @@ jobs:
 
   # Check project with clang-format
   code-style:
+    if: github.event.action != 'closed'
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v1

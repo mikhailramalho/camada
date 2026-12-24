@@ -17,6 +17,9 @@ on:
   pull_request:
     branches:
     - master
+    # closed only joins the concurrency group below, cancelling the pull
+    # request's runs once it is merged or closed; every job skips it.
+    types: [opened, synchronize, reopened, closed]
 
 
 # A new push to a pull request cancels its older run; pushes to master each get
@@ -27,6 +30,7 @@ concurrency:
 
 jobs:
   linux:
+    if: github.event.action != 'closed'
     strategy:
       fail-fast: false
       matrix:
@@ -58,6 +62,7 @@ jobs:
       run: ctest --test-dir scripts/release-consumer/build --parallel 4 --output-on-failure
 
   windows:
+    if: github.event.action != 'closed'
     name: Windows release consumer
     runs-on: windows-latest
     steps:
@@ -80,6 +85,7 @@ jobs:
       run: ctest --test-dir scripts/release-consumer/build -C Release --parallel 4 --output-on-failure
 
   macos:
+    if: github.event.action != 'closed'
     name: macOS release consumer
     runs-on: macos-15
     steps:
@@ -116,6 +122,7 @@ jobs:
       run: ctest --test-dir scripts/release-consumer/build --parallel 4 --output-on-failure
 
   subproject:
+    if: github.event.action != 'closed'
     name: macOS subproject consumer
     runs-on: macos-15
     steps:
