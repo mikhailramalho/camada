@@ -233,20 +233,28 @@ static inline SMTExprRef mkFPInfBits(SMTSolver &S, bool Negative,
                 S.mkBVFromDec(0, SWidth - 1));
 }
 
+// Each special value has one bit pattern, so one bit-equality tests it.
+static inline SMTExprRef mkIsSpecial(SMTSolver &S, const SMTExprRef &Exp,
+                                     FPSpecialValueKind Kind, bool Sign) {
+  return S.mkEqual(Exp,
+                   getFPSpecial(S, Exp->Sort->getFPExponentWidth(),
+                                Exp->Sort->getFPSignificandBits(), Kind, Sign));
+}
+
 static inline SMTExprRef mkIsPZero(SMTSolver &S, const SMTExprRef &Exp) {
-  return S.mkAnd(S.mkFPIsZero(Exp), mkIsPos(S, Exp));
+  return mkIsSpecial(S, Exp, FPSpecialValueKind::Zero, false);
 }
 
 static inline SMTExprRef mkIsNZero(SMTSolver &S, const SMTExprRef &Exp) {
-  return S.mkAnd(S.mkFPIsZero(Exp), mkIsNeg(S, Exp));
+  return mkIsSpecial(S, Exp, FPSpecialValueKind::Zero, true);
 }
 
 static inline SMTExprRef mkIsPInf(SMTSolver &S, const SMTExprRef &Exp) {
-  return S.mkAnd(S.mkFPIsInfinite(Exp), mkIsPos(S, Exp));
+  return mkIsSpecial(S, Exp, FPSpecialValueKind::Inf, false);
 }
 
 static inline SMTExprRef mkIsNInf(SMTSolver &S, const SMTExprRef &Exp) {
-  return S.mkAnd(S.mkFPIsInfinite(Exp), mkIsNeg(S, Exp));
+  return mkIsSpecial(S, Exp, FPSpecialValueKind::Inf, true);
 }
 
 // 1.0: the biased exponent of 2^0 is the bias itself, which is mkMaxExp.
@@ -589,17 +597,12 @@ static void renormalize(SMTSolverImpl &S, SMTExprRef &Exp, SMTExprRef &Sig,
 }
 
 SMTExprRef SMTSolverImpl::mkFPIsNormalImpl(const SMTExprRef &Exp) {
-  // Extract the exponent
+  // Normal iff the exponent is neither all zeros (zero, subnormal) nor all
+  // ones (infinity, NaN).
   SMTExprRef exp = extractExp(*this, Exp);
-
-  SMTExprRef isSubnormal = mkFPIsSubnormal(Exp);
-  SMTExprRef isZero = mkFPIsZero(Exp);
-
-  SMTExprRef isSpecial = mkEqual(exp, mkTopExp(*this, exp->getWidth()));
-
-  SMTExprRef orEx = mkOr(isSpecial, isSubnormal);
-  orEx = mkOr(isZero, orEx);
-  SMTExprRef result = mkNot(orEx);
+  unsigned W = exp->getWidth();
+  SMTExprRef result = mkAnd(mkNot(mkEqual(exp, mkBotExp(*this, W))),
+                            mkNot(mkEqual(exp, mkTopExp(*this, W))));
   return rewrapAs(result, SMTExprKind::FPIsNormal);
 }
 
@@ -1597,55 +1600,60 @@ SMTExprRef SMTSolverImpl::mkFPFMAImpl(const SMTExprRef &X, const SMTExprRef &Y,
   return rewrapAs(result, SMTExprKind::FPFMA);
 }
 
+// fp.lt, or fp.leq when OrEqual: equal magnitudes then compare true, and so
+// do two zeros of any sign.
+static SMTExprRef mkFPLess(SMTSolver &S, const SMTExprRef &LHS,
+                           const SMTExprRef &RHS, bool OrEqual) {
+  SMTExprRef x_is_nan = S.mkFPIsNaN(LHS);
+  SMTExprRef y_is_nan = S.mkFPIsNaN(RHS);
+  SMTExprRef c1 = S.mkOr(x_is_nan, y_is_nan);
+  SMTExprRef x_is_zero = S.mkFPIsZero(LHS);
+  SMTExprRef y_is_zero = S.mkFPIsZero(RHS);
+  SMTExprRef c2 = S.mkAnd(x_is_zero, y_is_zero);
+
+  SMTExprRef x_sgn = extractSgn(S, LHS);
+  SMTExprRef x_sig = extractSig(S, LHS);
+  SMTExprRef x_exp = extractExp(S, LHS);
+
+  SMTExprRef y_sgn = extractSgn(S, RHS);
+  SMTExprRef y_sig = extractSig(S, RHS);
+  SMTExprRef y_exp = extractExp(S, RHS);
+
+  SMTExprRef one_1 = mkBVOne1(S);
+  SMTExprRef nil_1 = mkBVZero1(S);
+  SMTExprRef c3 = S.mkEqual(x_sgn, one_1);
+
+  SMTExprRef y_sgn_eq_0 = S.mkEqual(y_sgn, nil_1);
+  SMTExprRef y_lt_x_exp = S.mkBVUlt(y_exp, x_exp);
+  SMTExprRef y_lt_x_sig =
+      (OrEqual ? S.mkBVUle(y_sig, x_sig) : S.mkBVUlt(y_sig, x_sig));
+  SMTExprRef y_eq_x_exp = S.mkEqual(y_exp, x_exp);
+  SMTExprRef y_le_x_sig_exp = S.mkAnd(y_eq_x_exp, y_lt_x_sig);
+  SMTExprRef t3_or = S.mkOr(y_lt_x_exp, y_le_x_sig_exp);
+  SMTExprRef t3 = S.mkIte(y_sgn_eq_0, S.mkBool(true), t3_or);
+
+  SMTExprRef y_sgn_eq_1 = S.mkEqual(y_sgn, one_1);
+  SMTExprRef x_lt_y_exp = S.mkBVUlt(x_exp, y_exp);
+  SMTExprRef x_eq_y_exp = S.mkEqual(x_exp, y_exp);
+  SMTExprRef x_lt_y_sig =
+      (OrEqual ? S.mkBVUle(x_sig, y_sig) : S.mkBVUlt(x_sig, y_sig));
+  SMTExprRef x_le_y_sig_exp = S.mkAnd(x_eq_y_exp, x_lt_y_sig);
+  SMTExprRef t4_or = S.mkOr(x_lt_y_exp, x_le_y_sig_exp);
+  SMTExprRef t4 = S.mkIte(y_sgn_eq_1, S.mkBool(false), t4_or);
+
+  SMTExprRef c3t3t4 = S.mkIte(c3, t3, t4);
+  SMTExprRef c2else = S.mkIte(c2, S.mkBool(OrEqual), c3t3t4);
+  return S.mkIte(c1, S.mkBool(false), c2else);
+}
+
 SMTExprRef SMTSolverImpl::mkFPLtImpl(const SMTExprRef &LHS,
                                      const SMTExprRef &RHS) {
-  SMTExprRef x_is_nan = mkFPIsNaN(LHS);
-  SMTExprRef y_is_nan = mkFPIsNaN(RHS);
-  SMTExprRef c1 = mkOr(x_is_nan, y_is_nan);
-  SMTExprRef x_is_zero = mkFPIsZero(LHS);
-  SMTExprRef y_is_zero = mkFPIsZero(RHS);
-  SMTExprRef c2 = mkAnd(x_is_zero, y_is_zero);
-
-  SMTExprRef x_sgn = extractSgn(*this, LHS);
-  SMTExprRef x_sig = extractSig(*this, LHS);
-  SMTExprRef x_exp = extractExp(*this, LHS);
-
-  SMTExprRef y_sgn = extractSgn(*this, RHS);
-  SMTExprRef y_sig = extractSig(*this, RHS);
-  SMTExprRef y_exp = extractExp(*this, RHS);
-
-  SMTExprRef one_1 = mkBVOne1(*this);
-  SMTExprRef nil_1 = mkBVZero1(*this);
-  SMTExprRef c3 = mkEqual(x_sgn, one_1);
-
-  SMTExprRef y_sgn_eq_0 = mkEqual(y_sgn, nil_1);
-  SMTExprRef y_lt_x_exp = mkBVUlt(y_exp, x_exp);
-  SMTExprRef y_lt_x_sig = mkBVUlt(y_sig, x_sig);
-  SMTExprRef y_eq_x_exp = mkEqual(y_exp, x_exp);
-  SMTExprRef y_le_x_sig_exp = mkAnd(y_eq_x_exp, y_lt_x_sig);
-  SMTExprRef t3_or = mkOr(y_lt_x_exp, y_le_x_sig_exp);
-  SMTExprRef t3 = mkIte(y_sgn_eq_0, mkBool(true), t3_or);
-
-  SMTExprRef y_sgn_eq_1 = mkEqual(y_sgn, one_1);
-  SMTExprRef x_lt_y_exp = mkBVUlt(x_exp, y_exp);
-  SMTExprRef x_eq_y_exp = mkEqual(x_exp, y_exp);
-  SMTExprRef x_lt_y_sig = mkBVUlt(x_sig, y_sig);
-  SMTExprRef x_le_y_sig_exp = mkAnd(x_eq_y_exp, x_lt_y_sig);
-  SMTExprRef t4_or = mkOr(x_lt_y_exp, x_le_y_sig_exp);
-  SMTExprRef t4 = mkIte(y_sgn_eq_1, mkBool(false), t4_or);
-
-  SMTExprRef c3t3t4 = mkIte(c3, t3, t4);
-  SMTExprRef c2else = mkIte(c2, mkBool(false), c3t3t4);
-  SMTExprRef result = mkIte(c1, mkBool(false), c2else);
-  return rewrapAs(result, SMTExprKind::FPLt);
+  return rewrapAs(mkFPLess(*this, LHS, RHS, false), SMTExprKind::FPLt);
 }
 
 SMTExprRef SMTSolverImpl::mkFPLeImpl(const SMTExprRef &LHS,
                                      const SMTExprRef &RHS) {
-  SMTExprRef lt = mkFPLt(LHS, RHS);
-  SMTExprRef eq = mkFPEqual(LHS, RHS);
-  SMTExprRef result = mkOr(lt, eq);
-  return rewrapAs(result, SMTExprKind::FPLe);
+  return rewrapAs(mkFPLess(*this, LHS, RHS, true), SMTExprKind::FPLe);
 }
 
 SMTExprRef SMTSolverImpl::mkFPEqualImpl(const SMTExprRef &LHS,
