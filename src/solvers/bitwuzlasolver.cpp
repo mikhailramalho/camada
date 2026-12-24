@@ -1033,9 +1033,13 @@ SMTExprRef BitwuzlaSolver::mkBVToIEEEFPImpl(const SMTExprRef &Exp,
 }
 
 SMTExprRef BitwuzlaSolver::mkIEEEFPToBVImpl(const SMTExprRef &Exp) {
-  // No native fp->bv primitive: emulate it as an uninterpreted function
-  // so equal FP values report equal bits (see mkIEEEFPToBVViaUF).
-  return mkIEEEFPToBVViaUF(Exp);
+  // FP_TO_IEEE_BV comes from
+  // scripts/cmake/patches/bitwuzla-fp-to-ieee-bv.patch; upstream Bitwuzla has
+  // no fp->bv primitive (bitwuzla/bitwuzla#227).
+  return makeExprRef<BitwExpr>(
+      SMTExprKind::IEEEFPToBV, Context, mkBVSort(Exp->getWidth()),
+      bitwuzla_mk_term1(TermManager, BITWUZLA_KIND_FP_TO_IEEE_BV,
+                        toSolverExpr<BitwExpr>(*Exp).Expr));
 }
 
 void BitwuzlaSolver::armCheckDeadline() {

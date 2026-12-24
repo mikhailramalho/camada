@@ -523,6 +523,21 @@ inline void fp_ieee_bv_consistency(const camada::SMTSolverRef &solver,
   }
 }
 
+// A float with no known bits can be any NaN, as on real hardware. Bitwuzla's
+// patched fp.to_ieee_bv packs every NaN as the one quiet NaN, which made
+// `memcpy(&u, &f, 4); assert(u != 0x7fc00001)` verify for a nondet f.
+inline void fp_ieee_bv_any_nan_pattern(const camada::SMTSolverRef &solver,
+                                       camada::FPEncoding Encoding) {
+  for (int64_t Pattern : {0x7fc00001LL, 0xff800001LL}) {
+    solver->reset();
+    INFO("pattern " << Pattern);
+    auto f = solver->mkSymbol("anynan_f", solver->mkFP32Sort(Encoding));
+    solver->addConstraint(solver->mkEqual(solver->mkIEEEFPToBV(f),
+                                          solver->mkBVFromDec(Pattern, 32)));
+    REQUIRE(solver->check() == camada::CheckResult::SAT);
+  }
+}
+
 // Regression: mkIEEEFPToBV must return a PLAIN BV sort, not BVFP. The
 // native backends used to tag the bit pattern with the BVFP sort, which
 // leaked into caller sort comparisons — ESBMC's float→int bitcast

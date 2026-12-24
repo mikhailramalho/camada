@@ -2470,6 +2470,28 @@ SMTExprRef SMTSolverImpl::mkIEEEFPToBV(const SMTExprRef &Exp) {
     return It->second;
   SMTExprRef theExp =
       CAMADA_FP_DISPATCH(usesBVFPEncoding(Exp), mkIEEEFPToBVImpl, Exp);
+  // Native ops (Z3, MathSAT, patched Bitwuzla) pack every NaN as the one
+  // quiet NaN, which hides the other NaN patterns real hardware can produce:
+  // `memcpy(&u, &f, 4); assert(u != 0x7fc00001)` verified for a nondet f.
+  // Give NaN a free pattern: sign and payload free, the payload nonzero. One
+  // pattern per format, as SMT-LIB has one NaN, so equal terms still report
+  // equal bits. BV-encoded FP is its own bits, and the UF emulation
+  // (IEEEBVAppCache) already leaves NaN free; its tie also links Exp to the
+  // bare application in IEEEBVShadow, so wrapping it would make later reads
+  // disagree with this one.
+  if (!usesBVFPEncoding(Exp) && !IEEEBVAppCache.count(&*Exp)) {
+    unsigned E = Exp->Sort->getFPExponentWidth();
+    unsigned M = Exp->Sort->getFPSignificandWidth();
+    std::string Fmt = std::to_string(E) + "_" + std::to_string(M);
+    SMTExprRef Sign =
+        mkSymbolUnchecked("__CAMADA_nan_sign_" + Fmt, mkBVSort(1));
+    SMTExprRef Payload =
+        mkSymbolUnchecked("__CAMADA_nan_payload_" + Fmt, mkBVSort(M));
+    SMTExprRef Nan = mkBVConcat(
+        mkBVConcat(Sign, mkBVNot(mkBVFromDec(0, E))),
+        mkIte(mkEqual(Payload, mkBVFromDec(0, M)), mkBVFromDec(1, M), Payload));
+    theExp = mkIte(mkFPIsNaN(Exp), Nan, theExp);
+  }
   // Exactly a plain BV sort: isBVSort() also answers true for BVFP, and a
   // BVFP-sorted result would leak into caller sort comparisons.
   assert(theExp->Sort->getSortKind() == SMTSortKind::BV);
