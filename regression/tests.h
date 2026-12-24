@@ -606,6 +606,8 @@ inline void tests_fp(const camada::SMTSolverRef &solver) {
   RESETANDARGTEST(fp_ieee_bv_bitexact_roundtrip, BVFP);
   RESETANDARGTEST(fp_ieee_bv_consistency, NativeFP);
   RESETANDARGTEST(fp_ieee_bv_consistency, BVFP);
+  RESETANDARGTEST(fp_ieee_bv_any_nan_pattern, NativeFP);
+  RESETANDARGTEST(fp_ieee_bv_any_nan_pattern, BVFP);
   RESETANDARGTEST(fp_to_signed_bv_multiple_widths, BVFP);
   RESETANDARGTEST(fp_denormal_round_to_integral, NativeFP);
   RESETANDARGTEST(fp_denormal_round_to_integral, BVFP);
