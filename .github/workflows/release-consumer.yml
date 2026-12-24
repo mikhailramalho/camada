@@ -31,8 +31,15 @@ jobs:
     - name: Install Dependencies
       run: sudo apt-get update && sudo apt-get install -y cmake linux-libc-dev meson ninja-build gperf doxygen pkg-config libgmp-dev libmpfr-dev python3
 
+    # release.py wipes its build dir, so keep the solver builds outside it.
+    - name: Cache deps
+      uses: actions/cache@v4
+      with:
+        path: release-deps
+        key: ${{ runner.os }}${{ runner.arch == 'ARM64' && '-ARM64' || '' }}-release-deps-${{ hashFiles('scripts/cmake/CamadaDependencies.cmake', 'scripts/cmake/patches/**') }}
+
     - name: Generate release
-      run: python3 ./scripts/release.py
+      run: CAMADA_DEPS_DIR=$PWD/release-deps python3 ./scripts/release.py
 
     - name: Configure consumer
       run: cmake -S scripts/release-consumer -B scripts/release-consumer/build -GNinja -DCMAKE_PREFIX_PATH=$PWD/release
@@ -81,8 +88,14 @@ jobs:
         echo "LDFLAGS=-L$(brew --prefix gmp)/lib" >> $GITHUB_ENV
         echo "PKG_CONFIG_PATH=$(brew --prefix gmp)/lib/pkgconfig:$(brew --prefix zlib)/lib/pkgconfig" >> $GITHUB_ENV
 
+    - name: Cache deps
+      uses: actions/cache@v4
+      with:
+        path: release-deps
+        key: ${{ runner.os }}-release-deps-${{ hashFiles('scripts/cmake/CamadaDependencies.cmake', 'scripts/cmake/patches/**') }}
+
     - name: Generate release
-      run: python3 ./scripts/release.py
+      run: CAMADA_DEPS_DIR=$PWD/release-deps python3 ./scripts/release.py
 
     - name: Configure consumer
       # `-L$(brew --prefix)/lib` makes -lgmp / -lmpfr resolvable: Homebrew
