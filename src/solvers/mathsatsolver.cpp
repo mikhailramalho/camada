@@ -681,6 +681,18 @@ SMTExprRef MathSATSolver::mkFPIsNormalImpl(const SMTExprRef &Exp) {
       msat_make_fp_isnormal(Context, toMathSATTerm(Exp)));
 }
 
+SMTExprRef MathSATSolver::mkFPIsNegativeImpl(const SMTExprRef &Exp) {
+  return makeExprRef<MathSATExpr>(
+      SMTExprKind::FPIsNegative, &Context, mkBoolSort(),
+      msat_make_fp_isneg(Context, toMathSATTerm(Exp)));
+}
+
+SMTExprRef MathSATSolver::mkFPIsPositiveImpl(const SMTExprRef &Exp) {
+  return makeExprRef<MathSATExpr>(
+      SMTExprKind::FPIsPositive, &Context, mkBoolSort(),
+      msat_make_fp_ispos(Context, toMathSATTerm(Exp)));
+}
+
 SMTExprRef MathSATSolver::mkFPIsZeroImpl(const SMTExprRef &Exp) {
   return makeExprRef<MathSATExpr>(
       SMTExprKind::FPIsZero, &Context, mkBoolSort(),

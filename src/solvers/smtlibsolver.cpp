@@ -1609,6 +1609,10 @@ CAMADA_SMTLIB_UNARY(mkFPIsSubnormalImpl, "fp.isSubnormal", FPIsSubnormal,
                     mkBoolSort())
 CAMADA_SMTLIB_UNARY(mkFPIsNormalImpl, "fp.isNormal", FPIsNormal, mkBoolSort())
 CAMADA_SMTLIB_UNARY(mkFPIsZeroImpl, "fp.isZero", FPIsZero, mkBoolSort())
+CAMADA_SMTLIB_UNARY(mkFPIsNegativeImpl, "fp.isNegative", FPIsNegative,
+                    mkBoolSort())
+CAMADA_SMTLIB_UNARY(mkFPIsPositiveImpl, "fp.isPositive", FPIsPositive,
+                    mkBoolSort())
 
 CAMADA_SMTLIB_RM_BINARY(mkFPMulImpl, "fp.mul", FPMul)
 CAMADA_SMTLIB_RM_BINARY(mkFPDivImpl, "fp.div", FPDiv)

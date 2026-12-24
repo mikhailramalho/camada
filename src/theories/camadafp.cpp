@@ -614,6 +614,18 @@ SMTExprRef SMTSolverImpl::mkFPIsZeroImpl(const SMTExprRef &Exp) {
   return rewrapAs(result, SMTExprKind::FPIsZero);
 }
 
+SMTExprRef SMTSolverImpl::mkFPIsNegativeImpl(const SMTExprRef &Exp) {
+  // NaN has no sign in SMT-LIB: it is neither negative nor positive, so the
+  // sign bit alone is not enough.
+  SMTExprRef result = mkAnd(mkNot(mkFPIsNaN(Exp)), mkIsNeg(*this, Exp));
+  return rewrapAs(result, SMTExprKind::FPIsNegative);
+}
+
+SMTExprRef SMTSolverImpl::mkFPIsPositiveImpl(const SMTExprRef &Exp) {
+  SMTExprRef result = mkAnd(mkNot(mkFPIsNaN(Exp)), mkIsPos(*this, Exp));
+  return rewrapAs(result, SMTExprKind::FPIsPositive);
+}
+
 SMTExprRef SMTSolverImpl::mkFPMulImpl(const SMTExprRef &LHS,
                                       const SMTExprRef &RHS,
                                       const SMTExprRef &R) {
@@ -2330,7 +2342,14 @@ SMTExprRef SMTSolverImpl::round(const SMTExprRef &R, const SMTExprRef &Sgn,
   SMTExprRef e_eq_emax_and_sigm1 = mkAnd(e_eq_emax, sigm1);
   SMTExprRef OVF1 = mkOr(e_top_three, e_eq_emax_and_sigm1);
 
-  // CMW: is this always large enough?
+  // Yes: the backstop just above rejects any format where SWidth + 4 does
+  // not fit, so by this point the count is guaranteed to. mkFPSort enforces
+  // the same bound earlier for sorts built through the public constructor,
+  // in terms of the user-visible SigWidth (SWidth - 1 here):
+  // 2*SWidth + 5 <= 2^(EWidth+1) - 1, which is stricter than what the
+  // rounder needs. Either way the ceiling is 2^(EWidth+1) - 1, the largest
+  // positive value an (EWidth + 2)-bit signed vector holds. Both checks are
+  // conditioned on EWidth < 31 to keep the shift itself in range.
   SMTExprRef lz = mkLeadingZeros(*this, Sig, EWidth + 2);
 
   SMTExprRef t = mkBVAdd(Exp, mkBVFromDec(1, EWidth + 2));

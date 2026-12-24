@@ -572,6 +572,7 @@ inline void tests_fp(const camada::SMTSolverRef &solver) {
   RESETANDTEST(fp_native_bv_predicate_parity);
   RESETANDTEST(ieee_fp_to_bv_after_check_reports);
   RESETANDTEST(fp_neg_nan_native_bv_parity);
+  RESETANDTEST(fp_sign_predicate_semantics);
   RESETANDTEST(fp_neg_nan_payload_bits);
   RESETANDTEST(fp_nan_payload_propagation);
   RESETANDTEST(fp_to_fp_nan_payload);

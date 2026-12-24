@@ -246,6 +246,8 @@ protected:
   SMTExprRef mkFPIsNormalImpl(const SMTExprRef &Exp) override;
 
   SMTExprRef mkFPIsZeroImpl(const SMTExprRef &Exp) override;
+  SMTExprRef mkFPIsNegativeImpl(const SMTExprRef &Exp) override;
+  SMTExprRef mkFPIsPositiveImpl(const SMTExprRef &Exp) override;
 
   SMTExprRef mkFPMulImpl(const SMTExprRef &LHS, const SMTExprRef &RHS,
                          const SMTExprRef &R) override;
