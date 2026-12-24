@@ -1,6 +1,13 @@
 name: Camada Code Style
 
 on: [push, pull_request]
+
+# A new push to a pull request cancels its older run; pushes to master each get
+# their own group, so they always finish and save their caches.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
 
   # Check project with clang-format
