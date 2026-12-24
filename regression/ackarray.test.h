@@ -161,6 +161,38 @@ inline void ack_model_query_stability(const camada::SMTSolverRef &solver) {
   REQUIRE(solver->check() == camada::CheckResult::SAT);
 }
 
+// Building a read after a SAT check asserts Ackermann axioms over fresh
+// symbols, and Z3, Bitwuzla and Yices drop their model on any assert. The
+// getter must then report the lost model, not reach a backend without one
+// (#240: Z3 threw "there is no current model", Bitwuzla and Yices aborted).
+inline void ack_read_after_check_reports(const camada::SMTSolverRef &solver) {
+  auto sort = solver->mkArraySort(solver->mkBVSort(8), solver->mkBVSort(8));
+  auto a = solver->mkSymbol("rac_a", sort);
+  auto b = solver->mkSymbol("rac_b", sort);
+  auto three = solver->mkBVFromDec(3, 8);
+  auto read = solver->mkArraySelect(a, three);
+  solver->addConstraint(solver->mkEqual(a, b));
+  solver->addConstraint(solver->mkEqual(read, solver->mkBVFromDec(5, 8)));
+  REQUIRE(solver->check() == camada::CheckResult::SAT);
+
+  // A read at an index the model already has keeps the model.
+  (void)solver->mkArraySelect(b, three);
+  auto Kept = solver->getBVInBin(read);
+  if (Kept)
+    REQUIRE(Kept.value() == "00000101");
+  else
+    REQUIRE(Kept.error().Code == camada::SMTErrorCode::InvalidUsage);
+
+  // A read at a new index mints a symbol the model has no value for.
+  (void)solver->mkArraySelect(b, solver->mkBVFromDec(7, 8));
+  (void)solver->mkArrayStore(b, solver->mkBVFromDec(4, 8), three);
+  auto Lost = solver->getBVInBin(read);
+  if (Lost)
+    REQUIRE(Lost.value() == "00000101");
+  else
+    REQUIRE(Lost.error().Code == camada::SMTErrorCode::InvalidUsage);
+}
+
 // Prototype bug 6: a user symbol shaped like an internal leaf name must
 // not alias a read (internal reads live in the reserved __CAMADA_ name
 // space, which mkSymbol rejects for users).
@@ -475,6 +507,8 @@ inline void ack_array_tests_flat(const camada::SMTSolverRef &solver) {
   ack_fp_element_semantics(solver);
   solver->reset();
   ack_check_sat_assuming(solver);
+  solver->reset();
+  ack_read_after_check_reports(solver);
 }
 
 // Everything, including fixtures that mint reads inside (push) scopes —
