@@ -124,6 +124,8 @@ set(CAMADA_CADICAL_PREFIX "${CAMADA_DEPS_DIR}/cadical")
 set(CAMADA_CADICAL_LIB "${CAMADA_CADICAL_PREFIX}/lib/libcadical.a")
 set(CAMADA_CADICAL_SRC_DIR
     "${CAMADA_DEPS_SRC_DIR}/cadical-${_camada_cadical_tag}")
+# Captured here: inside a function this names the caller's directory.
+set(CAMADA_DEPS_PATCH_DIR "${CMAKE_CURRENT_LIST_DIR}/patches")
 set(CAMADA_BITWUZLA_GIT_TAG
     "0.11.1"
     CACHE STRING "Bitwuzla tag used when building it from source")
@@ -1265,6 +1267,28 @@ function(camada_build_bitwuzla_from_source)
   endif()
   file(WRITE "${bitwuzla_meson}" "${bitwuzla_meson_patched}")
 
+  # Adds FP_TO_IEEE_BV, which upstream lacks (bitwuzla/bitwuzla#227). The source
+  # tree is reused across configures, so skip it when already applied.
+  find_program(patch_program patch REQUIRED)
+  set(bitwuzla_patch "${CAMADA_DEPS_PATCH_DIR}/bitwuzla-fp-to-ieee-bv.patch")
+  execute_process(
+    COMMAND ${patch_program} -p1 -R --dry-run -s -f -i "${bitwuzla_patch}"
+    WORKING_DIRECTORY "${bitwuzla_source_dir}"
+    RESULT_VARIABLE bitwuzla_patch_applied
+    OUTPUT_QUIET ERROR_QUIET)
+  if(NOT bitwuzla_patch_applied EQUAL 0)
+    execute_process(
+      COMMAND ${patch_program} -p1 -N -s -i "${bitwuzla_patch}"
+      WORKING_DIRECTORY "${bitwuzla_source_dir}"
+      RESULT_VARIABLE bitwuzla_patch_result)
+    if(NOT bitwuzla_patch_result EQUAL 0)
+      message(
+        FATAL_ERROR
+          "Could not apply ${bitwuzla_patch} to Bitwuzla ${CAMADA_BITWUZLA_GIT_TAG}; the patch needs updating for this version."
+      )
+    endif()
+  endif()
+
   # gmp.pc and mpfr.pc of our own GMP and MPFR, ahead of the system's.
   camada_setup_mpfr()
   set(saved_pkg_config_path "$ENV{PKG_CONFIG_PATH}")
@@ -1337,7 +1361,17 @@ function(camada_setup_bitwuzla)
   camada_should_download_dependency(bitwuzla_download TRUE)
   file(GLOB bitwuzla_pre_0_10 "${CAMADA_DEPS_INSTALL_DIR}/lib*/libbitwuzlabv.a"
        "${CAMADA_DEPS_INSTALL_DIR}/lib*/*/libbitwuzlabv.a")
+  # A tree staged before the FP_TO_IEEE_BV patch is rebuilt too.
+  set(bitwuzla_enums "${CAMADA_DEPS_INSTALL_DIR}/include/bitwuzla/enums.h")
+  set(bitwuzla_unpatched FALSE)
+  if(EXISTS "${bitwuzla_enums}")
+    file(STRINGS "${bitwuzla_enums}" bitwuzla_ieee_kind REGEX "FP_TO_IEEE_BV")
+    if(NOT bitwuzla_ieee_kind)
+      set(bitwuzla_unpatched TRUE)
+    endif()
+  endif()
   if(NOT EXISTS "${CAMADA_DEPS_INSTALL_DIR}/include/bitwuzla/c/bitwuzla.h"
+     OR (bitwuzla_download AND bitwuzla_unpatched)
      OR (bitwuzla_download
          AND (bitwuzla_pre_0_10 OR NOT EXISTS
                                    "${CAMADA_DEPS_INSTALL_DIR}/lib/libmpfr.a")))
