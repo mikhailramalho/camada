@@ -316,6 +316,18 @@ SMTExprRef BitwuzlaSolver::mkFPIsZeroImpl(const SMTExprRef &Exp) {
       mkTerm1(TermManager, BITWUZLA_KIND_FP_IS_ZERO, Exp));
 }
 
+SMTExprRef BitwuzlaSolver::mkFPIsNegativeImpl(const SMTExprRef &Exp) {
+  return makeExprRef<BitwExpr>(
+      SMTExprKind::FPIsNegative, Context, mkBoolSort(),
+      mkTerm1(TermManager, BITWUZLA_KIND_FP_IS_NEG, Exp));
+}
+
+SMTExprRef BitwuzlaSolver::mkFPIsPositiveImpl(const SMTExprRef &Exp) {
+  return makeExprRef<BitwExpr>(
+      SMTExprKind::FPIsPositive, Context, mkBoolSort(),
+      mkTerm1(TermManager, BITWUZLA_KIND_FP_IS_POS, Exp));
+}
+
 SMTExprRef BitwuzlaSolver::mkBVAddImpl(const SMTExprRef &LHS,
                                        const SMTExprRef &RHS) {
   return makeExprRef<BitwExpr>(

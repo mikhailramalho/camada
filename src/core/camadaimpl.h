@@ -792,6 +792,8 @@ public:
   SMTExprRef mkFPIsSubnormal(const SMTExprRef &Exp) override final;
   SMTExprRef mkFPIsNormal(const SMTExprRef &Exp) override final;
   SMTExprRef mkFPIsZero(const SMTExprRef &Exp) override final;
+  SMTExprRef mkFPIsNegative(const SMTExprRef &Exp) override final;
+  SMTExprRef mkFPIsPositive(const SMTExprRef &Exp) override final;
   SMTExprRef mkFPMul(const SMTExprRef &LHS, const SMTExprRef &RHS,
                      const SMTExprRef &R) override final;
   SMTExprRef mkFPDiv(const SMTExprRef &LHS, const SMTExprRef &RHS,
@@ -1352,6 +1354,10 @@ protected:
   virtual SMTExprRef mkFPIsNormalImpl(const SMTExprRef &Exp);
 
   virtual SMTExprRef mkFPIsZeroImpl(const SMTExprRef &Exp);
+
+  virtual SMTExprRef mkFPIsNegativeImpl(const SMTExprRef &Exp);
+
+  virtual SMTExprRef mkFPIsPositiveImpl(const SMTExprRef &Exp);
 
   virtual SMTExprRef mkFPMulImpl(const SMTExprRef &LHS, const SMTExprRef &RHS,
                                  const SMTExprRef &R);

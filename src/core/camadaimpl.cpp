@@ -1210,6 +1210,16 @@ CAMADA_DEFINE_FP_UNARY_WRAPPER(mkFPIsNormal, mkFPIsNormalImpl,
 CAMADA_DEFINE_FP_UNARY_WRAPPER(mkFPIsZero, mkFPIsZeroImpl, requireFPSort(Exp),
                                assert(theExp->isBoolSort()))
 
+CAMADA_DEFINE_FP_UNARY_WRAPPER(
+    mkFPIsNegative, mkFPIsNegativeImpl,
+    requireFPSort(Exp, "Expected floating-point expression"),
+    assert(theExp->isBoolSort()))
+
+CAMADA_DEFINE_FP_UNARY_WRAPPER(
+    mkFPIsPositive, mkFPIsPositiveImpl,
+    requireFPSort(Exp, "Expected floating-point expression"),
+    assert(theExp->isBoolSort()))
+
 CAMADA_DEFINE_FP_RM_BINARY_WRAPPER(mkFPMul, mkFPMulImpl)
 
 CAMADA_DEFINE_FP_RM_BINARY_WRAPPER(mkFPDiv, mkFPDivImpl)

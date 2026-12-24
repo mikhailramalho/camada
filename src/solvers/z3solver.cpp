@@ -306,6 +306,18 @@ SMTExprRef Z3Solver::mkFPIsZeroImpl(const SMTExprRef &Exp) {
                              toZ3Expr(Exp).mk_is_zero());
 }
 
+SMTExprRef Z3Solver::mkFPIsNegativeImpl(const SMTExprRef &Exp) {
+  return makeExprRef<Z3Expr>(
+      SMTExprKind::FPIsNegative, &Context, mkBoolSort(),
+      z3::to_expr(Context, Z3_mk_fpa_is_negative(Context, toZ3Expr(Exp))));
+}
+
+SMTExprRef Z3Solver::mkFPIsPositiveImpl(const SMTExprRef &Exp) {
+  return makeExprRef<Z3Expr>(
+      SMTExprKind::FPIsPositive, &Context, mkBoolSort(),
+      z3::to_expr(Context, Z3_mk_fpa_is_positive(Context, toZ3Expr(Exp))));
+}
+
 SMTExprRef Z3Solver::mkBVAddImpl(const SMTExprRef &LHS, const SMTExprRef &RHS) {
   return makeExprRef<Z3Expr>(SMTExprKind::BVAdd, &Context, LHS->Sort,
                              toZ3Expr(LHS) + toZ3Expr(RHS));
