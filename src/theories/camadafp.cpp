@@ -125,6 +125,9 @@ static inline SMTExprRef extractExpSig(SMTSolver &S, const SMTExprRef &Exp) {
   return S.mkBVExtract(Exp->getWidth() - 2, 0, Exp);
 }
 
+static std::string pow2Bits(unsigned Pow, int64_t Add, bool Negated,
+                            unsigned Width);
+
 /// The NaN an operation returns when one of its operands is already NaN:
 /// that operand, with the significand's leading bit forced to 1. IEEE-754
 /// recommends propagating an input NaN's payload (6.2) and requires the
@@ -134,8 +137,7 @@ static inline SMTExprRef extractExpSig(SMTSolver &S, const SMTExprRef &Exp) {
 static inline SMTExprRef quietNaNOf(SMTSolver &S, const SMTExprRef &Exp) {
   const unsigned Width = Exp->getWidth();
   const unsigned QuietBit = Exp->Sort->getFPSignificandBits() - 2;
-  SMTExprRef Mask =
-      S.mkBVShl(S.mkBVFromDec(1, Width), S.mkBVFromDec(QuietBit, Width));
+  SMTExprRef Mask = S.mkBVFromBin(pow2Bits(QuietBit, 0, false, Width), Width);
   return S.mkBVToIEEEFP(S.mkBVOr(S.mkIEEEFPToBV(Exp), Mask), Exp->Sort);
 }
 
@@ -1768,18 +1770,16 @@ SMTExprRef SMTSolverImpl::mkFPToFPImpl(const SMTExprRef &From,
     SMTExprRef exp_sub_lz = mkBVSub(mkBVSignExt(exp, 2), mkBVZeroExt(lz, 2));
 
     // check whether exponent is within roundable (to_ebits+2) range.
-    SMTExprRef max_exp = mkBVConcat(
-        mkBVFromBin(pow2Bits(to_ebits, -1, false, to_ebits + 1), to_ebits + 1),
-        mkBVZero1(*this));
+    SMTExprRef max_exp = mkBVFromBin(
+        pow2Bits(to_ebits + 1, -2, false, to_ebits + 2), to_ebits + 2);
     // -(2^(to_ebits+1)) + 2 == -(2^(to_ebits+1) - 2)
     SMTExprRef min_exp = mkBVFromBin(
         pow2Bits(to_ebits + 1, -2, true, to_ebits + 2), to_ebits + 2);
 
     SMTExprRef first_ovf_exp = mkBVFromBin(
         pow2Bits(to_ebits + 1, -1, false, from_ebits + 2), from_ebits + 2);
-    SMTExprRef first_udf_exp =
-        mkBVConcat(mkBVNeg(mkBVFromDec(1, from_ebits + 1 - to_ebits)),
-                   mkBVFromDec(1, to_ebits + 1));
+    SMTExprRef first_udf_exp = mkBVFromBin(
+        pow2Bits(to_ebits + 1, -1, true, from_ebits + 2), from_ebits + 2);
 
     SMTExprRef exp_in_range = mkBVExtract(to_ebits + 1, 0, exp_sub_lz);
     assert(exp_in_range->getWidth() == to_ebits + 2);
@@ -2094,14 +2094,14 @@ SMTExprRef SMTSolverImpl::mkFPToIntegralImpl(const SMTExprRef &From,
   SMTExprRef real_exp = mkBVSub(mkBVSignExt(a_exp, 1), mkBVZeroExt(a_lz, 1));
   SMTExprRef pow_2_sbitsm1 =
       mkBVFromBin(pow2Bits(sbits - 1, 0, false, sbits), sbits);
-  SMTExprRef m1 = mkBVNeg(mkBVFromDec(1, ebits + 1));
+  SMTExprRef m1 = mkBVFromDec(-1, ebits + 1);
   SMTExprRef t1 = mkEqual(a_sig, pow_2_sbitsm1);
   SMTExprRef t2 = mkEqual(real_exp, m1);
   SMTExprRef tie = mkAnd(t1, t2);
 
   SMTExprRef c421 = mkAnd(tie, rm_is_rte);
   SMTExprRef c422 = mkAnd(tie, rm_is_rta);
-  SMTExprRef c423 = mkBVSle(real_exp, mkBVNeg(mkBVFromDec(2, ebits + 1)));
+  SMTExprRef c423 = mkBVSle(real_exp, mkBVFromDec(-2, ebits + 1));
 
   SMTExprRef v42 = xone;
   v42 = mkIte(c423, xzero, v42);
@@ -2446,9 +2446,7 @@ SMTExprRef SMTSolverImpl::round(const SMTExprRef &R, const SMTExprRef &Sgn,
 
   SMTExprRef max_sig =
       mkBVFromBin(pow2Bits(SWidth - 1, -1, false, SWidth - 1), SWidth - 1);
-  SMTExprRef max_exp = mkBVConcat(
-      mkBVFromBin(pow2Bits(EWidth - 1, -1, false, EWidth - 1), EWidth - 1),
-      mkBVZero1(*this));
+  SMTExprRef max_exp = mkBVFromBin(pow2Bits(EWidth, -2, false, EWidth), EWidth);
   SMTExprRef inf_sig = mkBVFromDec(0, SWidth - 1);
   const SMTExprRef &inf_exp = top_exp;
 
