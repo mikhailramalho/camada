@@ -34,7 +34,7 @@ jobs:
           path: |
             build/deps
             build/_deps
-          key: ${{ runner.os }}-bench-deps-${{ hashFiles('scripts/cmake/CamadaDependencies.cmake') }}
+          key: ${{ runner.os }}-bench-deps-${{ hashFiles('scripts/cmake/CamadaDependencies.cmake', 'scripts/cmake/patches/**') }}
           # No prefix fallback, as in the build workflows' deps cache: a miss
           # rebuilds every dependency rather than restoring a tree whose
           # contents no longer match the recipe.

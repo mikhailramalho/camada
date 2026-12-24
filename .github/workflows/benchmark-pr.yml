@@ -8,6 +8,16 @@ on:
       - opened
       - synchronize
       - reopened
+      # Only joins the concurrency group, cancelling runs once the pull
+      # request is merged or closed; the job skips it.
+      - closed
+
+
+# A new push to a pull request cancels its older run; pushes to master each get
+# their own group, so they always finish and save their caches.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -17,6 +27,7 @@ permissions:
 
 jobs:
   benchmark-pr:
+    if: github.event.action != 'closed'
     runs-on: ubuntu-latest
 
     steps:
@@ -44,7 +55,7 @@ jobs:
           path: |
             build/deps
             build/_deps
-          key: ${{ runner.os }}-bench-deps-${{ hashFiles('scripts/cmake/CamadaDependencies.cmake') }}
+          key: ${{ runner.os }}-bench-deps-${{ hashFiles('scripts/cmake/CamadaDependencies.cmake', 'scripts/cmake/patches/**') }}
           # No prefix fallback, as in the build workflows' deps cache: a miss
           # rebuilds every dependency rather than restoring a tree whose
           # contents no longer match the recipe.
