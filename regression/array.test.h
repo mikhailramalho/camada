@@ -468,6 +468,22 @@ inline void array_model_values(const camada::SMTSolverRef &solver) {
   REQUIRE(array_model_value_at(solver, Model.value(), 2) == 20);
 }
 
+// Reading the model of an array whose elements are arrays must report, not
+// abort: Yices' getArrayValues treated every non-Bool element as a
+// bit-vector and asserted inside getWidth().
+inline void nested_array_values_report(const camada::SMTSolverRef &solver) {
+  auto bv8 = solver->mkBVSort(8);
+  auto idx = [&](int64_t V) { return solver->mkBVFromDec(V, 8); };
+  auto n = solver->mkSymbol(
+      "nested_n", solver->mkArraySort(bv8, solver->mkArraySort(bv8, bv8)));
+  solver->addConstraint(solver->mkEqual(
+      solver->mkArraySelect(solver->mkArraySelect(n, idx(2)), idx(3)), idx(4)));
+  REQUIRE(solver->check() == camada::CheckResult::SAT);
+  auto Model = solver->getArrayValues(n);
+  if (!Model)
+    REQUIRE(Model.error().Message.size() > 0);
+}
+
 inline void const_array_model_values(
     const camada::SMTSolverRef &solver,
     camada::ConstArrayLowering Lowering = camada::ConstArrayLowering::Auto) {
