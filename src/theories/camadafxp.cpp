@@ -824,7 +824,7 @@ SMTExprRef SMTSolverImpl::mkFXPShlOverflow(const SMTExprRef &Exp,
   // the original sign, i.e. be all-zeros or all-ones.
   SMTExprRef Top = mkBVExtract(W - 1, W - Amount - 1, Raw);
   SMTExprRef Zeros = mkBVFromDec(0, Amount + 1);
-  SMTExprRef Ones = mkBVNot(Zeros);
+  SMTExprRef Ones = mkBVFromDec(-1, Amount + 1);
   return mkNot(mkOr(mkEqual(Top, Zeros), mkEqual(Top, Ones)));
 }
 
